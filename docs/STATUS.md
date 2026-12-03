@@ -40,6 +40,8 @@ _Current state and session log, newest on top. The task list is `docs/TASKS.md`;
 
 ## Next steps
 
+**Test build 0.1.15 (2026-12-03): empty oldmemo messages carry an `<iv>`.** The messages that confirm a session (no text) left it out, and strict clients such as python-oldmemo reject a header without one. 331 tests. `dist/thunderbird-omemo-0.1.15.xpi`, not released. Next: the maintainer runs it in Thunderbird.
+
 **0.1.14 released 2026-11-24** (https://github.com/precisioncrab/thunderbird-omemo/releases/tag/v0.1.14; the maintainer's test passed in + Calls 0.3.13; `updates.json` and the DOAP file list it). Gumroad file: optional, now and then.
 
 **Test build 0.1.14 (2026-11-10): forged message carbons are dropped before decryption.** From an outside code review (2026-11-10, finding 1, critical): `decryptInPlace` believed a carbon's inner sender without checking that the carbon came from our own account, so anyone could send a carbon claiming to be from a contact and the add-on would start a session, use up a prekey and blind-trust the sender's key under that contact's name, before Thunderbird's own code saw the message. Now a carbon carrying OMEMO whose outer `from` isn't our own bare JID is dropped and logged (no `from` still counts as our own account, RFC 6120). 331 tests. `dist/thunderbird-omemo-0.1.14.xpi`. Next: the maintainer tests it (normal chat both ways, and a message sent from the phone still shows as ours), then the release.
@@ -70,6 +72,10 @@ _Current state and session log, newest on top. The task list is `docs/TASKS.md`;
 - **The project-root docs are not in git:** `NEXT.md`, `_context.md` and `AGENTS.md` sit outside the repo. Consider moving them in.
 
 ## Log
+
+### 2026-12-03
+
+- Test build 0.1.15: `encryptMessage` gives an empty oldmemo message a random 12-byte IV (`emptyIv` in `src/crypto/payload.js`), and `buildEncrypted` refuses an oldmemo message without one. Reading stays lenient, since versions up to 0.1.14 left it out. Also fixed: the forged carbon test failed about 1 run in 100, when both rounds picked the same one-time prekey.
 
 ### 2026-11-10
 

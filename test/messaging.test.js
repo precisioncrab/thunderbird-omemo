@@ -201,13 +201,14 @@ test("carbons go through decryption too: a replayed message arriving as a carbon
 test("a forged carbon (not from our own account) is dropped before it can start a session, use a prekey or trust a key", async () => {
   const { bridge, accounts, lines } = await setup();
   const t2 = bridge.accounts.get(accounts[T2]).store;
-  const t2Bundle = f.parseBundle("twomemo", parseXml(serialize(f.buildBundle("twomemo", t2.bundle("twomemo")))));
   // carol's own key exchange, claiming to come from test1 (received) or from
   // test2's own phone (sent).
   for (const [kind, claimed, inner] of [
     ["received", T1, `from="${T1}/phone" to="${T2}"`],
     ["sent", T2, `from="${T2}/phone" to="${T1}"`],
   ]) {
+    // A fresh bundle each time: the first round uses up a prekey, and the second could pick the same one.
+    const t2Bundle = f.parseBundle("twomemo", parseXml(serialize(f.buildBundle("twomemo", t2.bundle("twomemo")))));
     const attacker = createStore();
     const { encrypted } = encryptMessage(attacker, "twomemo", {
       ourJid: claimed,

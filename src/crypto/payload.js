@@ -135,6 +135,21 @@ export function emptyKeyMaterial(namespace, { random = randomBytes } = {}) {
   return namespace === "oldmemo" ? draw(random, 16, "empty message key") : new Uint8Array(32);
 }
 
+/**
+ * The <iv> of an empty OMEMO message. Nothing is encrypted with it, but
+ * oldmemo's header always has one, and strict clients (python-oldmemo)
+ * reject the whole message without it.
+ *
+ * @param {"oldmemo"|"twomemo"} namespace
+ * @param {object} [options]
+ * @param {(n: number) => Uint8Array} [options.random] - oldmemo only: 12 bytes.
+ * @returns {Uint8Array|null} null for twomemo, which has no <iv>.
+ */
+export function emptyIv(namespace, { random = randomBytes } = {}) {
+  assertNamespace(namespace);
+  return namespace === "oldmemo" ? draw(random, 12, "empty message IV") : null;
+}
+
 // --- internals ---
 
 function expandTwomemoKey(key) {

@@ -106,6 +106,9 @@ test("oldmemo: <encrypted> round-trips with prekey flags and an IV, and parses p
     "<payload>3q2+7w==</payload></encrypted>");
   assert.deepEqual(f.parseEncrypted(xml(text)), { namespace: "oldmemo", ...message });
 
+  assert.throws(() => f.buildEncrypted("oldmemo", { ...message, iv: null, payload: null }), /needs an IV/);
+
+  // Reading stays lenient: add-on versions up to 0.1.14 sent empty messages without <iv>.
   const other = f.parseEncrypted(xml(
     "<encrypted xmlns='eu.siacs.conversations.axolotl'><header sid='5'><key prekey='1' rid='9'>M8zd</key></header></encrypted>"));
   assert.deepEqual(other.keys, [{ jid: null, rid: 9, kex: true, data: h("33ccdd") }]);

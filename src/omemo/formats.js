@@ -200,7 +200,7 @@ export function parseBundle(ns, element) {
 /**
  * @param {"oldmemo"|"twomemo"} ns
  * @param {Omit<Encrypted, "namespace">} message - twomemo keys need a jid;
- *   oldmemo needs an iv when there is a payload.
+ *   oldmemo always needs an iv, with or without a payload.
  */
 export function buildEncrypted(ns, { sid, keys: entries, iv = null, payload = null }) {
   assertNamespace(ns);
@@ -214,13 +214,10 @@ export function buildEncrypted(ns, { sid, keys: entries, iv = null, payload = nu
 
   let headerChildren;
   if (ns === "oldmemo") {
-    if (payload && !iv) {
-      throw new Error("An oldmemo message with a payload needs an IV.");
+    if (!iv) {
+      throw new Error("An oldmemo message needs an IV, even without a payload.");
     }
-    headerChildren = entries.map(keyElement);
-    if (iv) {
-      headerChildren.push(el("iv", x, {}, [b64(iv)]));
-    }
+    headerChildren = [...entries.map(keyElement), el("iv", x, {}, [b64(iv)])];
   } else {
     // Group by JID, keeping first-appearance order.
     const byJid = new Map();

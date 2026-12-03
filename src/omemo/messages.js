@@ -77,15 +77,16 @@ export function encryptMessage(store, ns, { ourJid, body, recipients }, { random
   assertNamespace(ns);
   const us = bareJid(ourJid);
   let keyMaterial;
-  let sealed = null;
+  let iv;
+  let ciphertext = null;
   if (body === null) {
     keyMaterial = payload.emptyKeyMaterial(ns, { random });
+    iv = payload.emptyIv(ns, { random });
   } else {
     const plaintext = ns === "twomemo"
       ? envelope.buildEnvelope({ body, from: us }, { random })
       : new TextEncoder().encode(body);
-    sealed = payload.encrypt(ns, plaintext, { random });
-    keyMaterial = sealed.keyMaterial;
+    ({ keyMaterial, ciphertext, iv = null } = payload.encrypt(ns, plaintext, { random }));
   }
 
   const entries = [];
@@ -115,7 +116,7 @@ export function encryptMessage(store, ns, { ourJid, body, recipients }, { random
     }
   }
   return {
-    encrypted: { namespace: ns, sid: store.deviceId, keys: entries, iv: sealed?.iv ?? null, payload: sealed?.ciphertext ?? null },
+    encrypted: { namespace: ns, sid: store.deviceId, keys: entries, iv, payload: ciphertext },
     skipped,
   };
 }

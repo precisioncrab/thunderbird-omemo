@@ -84,6 +84,12 @@ for (const ns of keys.NAMESPACES) {
     // Bob's empty confirmation: no payload, and it clears Alice's key exchange.
     const confirm = send(ns, bob, null, [alice]);
     assert.doesNotMatch(confirm.xml, /<payload>/);
+    if (ns === "oldmemo") {
+      // 12 bytes are 16 base64 characters. python-oldmemo rejects a header without <iv>.
+      assert.match(confirm.xml, /<iv>[A-Za-z0-9+/]{16}<\/iv><\/header>/);
+    } else {
+      assert.doesNotMatch(confirm.xml, /<iv>/);
+    }
     assert.doesNotMatch(confirm.xml, /prekey=|kex=/);
     reload(alice);
     assert.deepEqual(receive(alice, confirm.xml, bob), {
