@@ -254,6 +254,121 @@ function sectionsListen(on) {
   });
 }
 
+// "Verify Identity..." in the chat's Encryption Status menu (Thunderbird
+// offers verification there only for OTR). It opens Thunderbird's own
+// "They match / They don't match" window for the contact's next unverified
+// device (src/omemo/bridge.js, startVerification). The same flow is on the
+// contact's right-click menu through the account buddy hooks in bridge.js.
+const VERIFY_LISTENER = "thunderbird-omemo-verify-identity";
+const VERIFY_ITEM_CLASS = "omemo-verify-identity";
+const VERIFY_DIALOG_URL = "chrome://messenger/content/chat/verify.xhtml";
+let _verifyListening = false;
+
+/** The XMPP conversation an Encryption Status menu belongs to. */
+function verifyConversationOf(popup) {
+  const info = popup.closest?.("chat-conversation-info");
+  const target = info?.getSelectedPanel?.()?._conv?.target;
+  return target?.wrappedJSObject ?? target ?? null;
+}
+
+function verifySay(conversation, text) {
+  safely("writing in the chat", () => conversation?.writeMessage?.(conversation.name, `[OMEMO] ${text}`, { system: true, noLog: true }));
+}
+
+/** Opens Thunderbird's verify window for the chat's next unverified device. */
+async function verifyOpen(win, conversation) {
+  let v;
+  try {
+    v = await _bridge.verification(conversation);
+  } catch (e) {
+    verifySay(conversation, `Can't verify: ${e?.message ?? e}`);
+    return;
+  }
+  safely("opening the verify window", () => {
+    let settle;
+    const completePromise = new Promise((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    completePromise.then((matches) => v.handleResult(matches), () => v.cancel());
+    // imISessionVerification, as Thunderbird's verify.xhtml reads it.
+    const session = {
+      challengeType: Ci.imISessionVerification.CHALLENGE_TEXT,
+      challenge: v.challenge,
+      challengeDescription: v.challengeDescription,
+      subject: v.subject,
+      completePromise,
+      submitResponse(matches) {
+        settle.resolve(Boolean(matches));
+      },
+      cancel() {
+        settle.reject(new Error("cancelled"));
+      },
+      QueryInterface: ChromeUtils.generateQI(["imISessionVerification"]),
+    };
+    session.wrappedJSObject = session;
+    win.openDialog(VERIFY_DIALOG_URL, "", "chrome,modal,titlebar,centerscreen", session);
+  });
+}
+
+/** popupshowing: adds or updates our item in an Encryption Status menu. */
+function verifyOnPopup(event) {
+  const popup = event.target;
+  if (!_bridge || !popup?.classList?.contains("encryption-menu-popup")) {
+    return;
+  }
+  safely("updating the Verify Identity item", () => {
+    const doc = popup.ownerDocument;
+    let item = popup.querySelector(`.${VERIFY_ITEM_CLASS}`);
+    if (!item) {
+      item = doc.createXULElement("menuitem");
+      item.classList.add(VERIFY_ITEM_CLASS);
+      item.addEventListener("command", () => {
+        if (_bridge && item._omemoConversation) {
+          verifyOpen(doc.defaultView, item._omemoConversation);
+        }
+      });
+      popup.appendChild(item);
+    }
+    const conversation = verifyConversationOf(popup);
+    item._omemoConversation = conversation;
+    item.hidden = true;
+    item.disabled = false;
+    item.setAttribute("label", "Verify Identity...");
+    _bridge.verifyState(conversation).then((state) => {
+      if (item._omemoConversation !== conversation) {
+        return;
+      }
+      item.hidden = state === "none";
+      if (state === "verified") {
+        item.setAttribute("label", "Identity Verified");
+        item.disabled = true;
+      }
+    }).catch((e) => diag(`ERROR: checking whether the chat can be verified: ${e?.message ?? e}`));
+  });
+}
+
+function verifyListen(on) {
+  if (on === _verifyListening) {
+    return;
+  }
+  _verifyListening = on;
+  safely(on ? "adding Verify Identity to the Encryption Status menu" : "taking Verify Identity out", () => {
+    const { ExtensionSupport } = ChromeUtils.importESModule(EXTENSION_SUPPORT_URL);
+    if (on) {
+      ExtensionSupport.registerWindowListener(VERIFY_LISTENER, {
+        chromeURLs: [SECTIONS_WINDOW_URL],
+        onLoadWindow: (win) => win.addEventListener("popupshowing", verifyOnPopup, true),
+      });
+    } else {
+      ExtensionSupport.unregisterWindowListener(VERIFY_LISTENER);
+      for (const win of sectionsWindows()) {
+        win.removeEventListener("popupshowing", verifyOnPopup, true);
+        win.document.querySelectorAll(`.${VERIFY_ITEM_CLASS}`).forEach((item) => item.remove());
+      }
+    }
+  });
+}
+
 // The generic stanza hook (watchStanzas, sendStanza, sendIq, addFeatures):
 // for code built on this add-on, such as calling. Kept here so they apply
 // whether they're set before or after install().
@@ -467,6 +582,7 @@ this.omemoXmpp = class extends ExtensionCommon.ExtensionAPI {
             throw new Error("[omemo] The hooks didn't install; see the [omemo] ERROR line.");
           }
           addSaveBlocker(_bridge);
+          verifyListen(true);
           safely("adding requested disco features", () => _bridge.addFeatures(_extraFeatures));
           safely("watching requested stanzas", applyWatch);
           safely("registering the /omemo command", () => {
@@ -684,6 +800,7 @@ this.omemoXmpp = class extends ExtensionCommon.ExtensionAPI {
       safely("taking the chat sections out", () => sectionsWindows().forEach(sectionsApply));
     }
     sectionsListen(false);
+    verifyListen(false);
     safely("stopping the chat sections' timer", () => ChromeUtils.importESModule(TIMER_URL).clearTimeout(_sectionsTimer));
     _connectedSinks.clear();
     observeConnects(false);

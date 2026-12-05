@@ -1023,7 +1023,7 @@ export function installBridge(tb) {
       return true;
     }
     if (word !== "" && word !== "status") {
-      say(conversation, "Usage: /omemo [on | off | default | status | help | qr | verify <device> [fingerprint] | trust <device> | distrust <device> | remove <device>]. Type /omemo help for what each one does.");
+      say(conversation, "Usage: /omemo [on | off | default | status | help | qr | verify <fingerprint or link> | verify <device> [fingerprint] | trust <device> | distrust <device> | remove <device>]. Type /omemo help for what each one does.");
       return true;
     }
     // Status, once we know the contact's devices.
@@ -1134,30 +1134,23 @@ export function installBridge(tb) {
     const store = omemo.store;
     const ourJid = bareJidOf(conversation._account);
     if (!deviceArg) {
-      say(conversation, `Add a device number: /omemo ${verb} <device>. Type /omemo to see the device numbers.`);
+      say(conversation, verb === "verify"
+        ? "Add the device's fingerprint (or its verification link, or its number): /omemo verify <fingerprint>. Type /omemo to see the devices."
+        : `Add a device number: /omemo ${verb} <device>. Type /omemo to see the device numbers.`);
+      return;
+    }
+    if (verb === "verify" && !/^\d+$/.test(deviceArg)) {
+      verifyPasted(conversation, omemo, peerJid, `${deviceArg}${fingerprintArg}`);
       return;
     }
     const deviceId = Number(deviceArg);
-    const listed = (jid) => ["twomemo", "oldmemo"].filter((ns) => store.devices(ns, jid).some((d) => d.id === deviceId));
-    // A device counts if it's on a device list or we've seen its key.
-    const known = (jid) => listed(jid).length > 0 || store.deviceKey(jid, deviceId) !== null;
-    const jid = known(peerJid) ? peerJid : known(ourJid) ? ourJid : null;
+    const jid = deviceKnown(store, peerJid, deviceId) ? peerJid : deviceKnown(store, ourJid, deviceId) ? ourJid : null;
     if (!Number.isInteger(deviceId) || jid === null) {
       say(conversation, `There's no device ${deviceArg} for ${peerJid} (or for you). Type /omemo to see the device numbers.`);
       return;
     }
     (async () => {
-      let fp = store.deviceKey(jid, deviceId);
-      if (fp === null) {
-        // No message from it yet: take the key from its published bundle.
-        const ns = listed(jid)[0] ?? "twomemo";
-        const bundle = await omemo.getBundle(ns, jid, deviceId);
-        if (!bundle) {
-          throw new Error(`device ${deviceId} hasn't published its keys`);
-        }
-        fp = formatFingerprint(bundle.identityKey.curve25519);
-        store.setDeviceKey(jid, deviceId, fp);
-      }
+      const fp = await fingerprintOf(omemo, jid, deviceId);
       if (verb === "verify" && fingerprintArg && fingerprintArg.replace(/\s/g, "") !== fp.replace(/ /g, "")) {
         say(conversation, `That fingerprint doesn't match device ${deviceId}'s key (${fp}). Not verified.`);
         return;
@@ -1167,6 +1160,262 @@ export function installBridge(tb) {
       notifyConversation(conversation);
       say(conversation, `${jid === ourJid ? "Your" : `${jid}'s`} device ${deviceId} (${fp}) is now ${TRUST_DESCRIPTIONS[state]}.`);
     })().catch((e) => say(conversation, `Couldn't ${verb} device ${deviceId}: ${e?.message ?? e}`));
+  }
+
+  /** The namespaces whose device list for `jid` has this device. */
+  function listedIn(store, jid, deviceId) {
+    return ["twomemo", "oldmemo"].filter((ns) => store.devices(ns, jid).some((d) => d.id === deviceId));
+  }
+
+  /** A device counts if it's on a device list or we've seen its key. */
+  function deviceKnown(store, jid, deviceId) {
+    return listedIn(store, jid, deviceId).length > 0 || store.deviceKey(jid, deviceId) !== null;
+  }
+
+  /** The devices `jid` lists, other than this Thunderbird. */
+  function listedDevices(store, jid) {
+    const ids = [...store.devices("twomemo", jid), ...store.devices("oldmemo", jid)].map((d) => d.id);
+    return [...new Set(ids)].filter((id) => id !== store.deviceId);
+  }
+
+  /**
+   * A device's fingerprint: the key it last used with us, or, if it hasn't
+   * sent us anything yet, the key in its published bundle.
+   *
+   * @throws if the device hasn't published its keys.
+   */
+  async function fingerprintOf(omemo, jid, deviceId) {
+    const store = omemo.store;
+    let fp = store.deviceKey(jid, deviceId);
+    if (fp === null) {
+      const ns = listedIn(store, jid, deviceId)[0] ?? "twomemo";
+      const bundle = await omemo.getBundle(ns, jid, deviceId);
+      if (!bundle) {
+        throw new Error(`device ${deviceId} hasn't published its keys`);
+      }
+      fp = formatFingerprint(bundle.identityKey.curve25519);
+      store.setDeviceKey(jid, deviceId, fp);
+    }
+    return fp;
+  }
+
+  /** A pasted fingerprint as 64 hex digits, or null (Conversations' "05" key-type prefix is dropped). */
+  function hexOf(text) {
+    const hex = String(text).replace(/[\s:]/g, "").toLowerCase();
+    return /^(05)?[0-9a-f]{64}$/.test(hex) ? hex.slice(-64) : null;
+  }
+
+  /**
+   * /omemo verify <fingerprint> or <link>: verifies whichever of the
+   * contact's (or our own) devices has that key. The link is the one
+   * Conversations, Cheogram and Snikket share, and our QR code holds:
+   * xmpp:<jid>?omemo-sid-<device>=<fingerprint>[;...].
+   */
+  function verifyPasted(conversation, omemo, peerJid, text) {
+    const store = omemo.store;
+    const ourJid = bareJidOf(conversation._account);
+    let wanted; // [{ jid, deviceId|null, hex }]
+    if (text.startsWith("xmpp:")) {
+      const match = /^xmpp:([^?]+)\?(.+)$/.exec(text);
+      let jid = null;
+      try {
+        jid = match ? bare(decodeURIComponent(match[1])) : null;
+      } catch {
+        // a malformed %-escape
+      }
+      const params = match ? match[2].split(/[;&]/).map((p) => /^omemo-sid-(\d+)=([0-9a-f]+)$/.exec(p)).filter(Boolean) : [];
+      wanted = params.map(([, id, fp]) => ({ jid, deviceId: Number(id), hex: hexOf(fp) })).filter((w) => w.hex);
+      if (!jid || !wanted.length) {
+        say(conversation, "That isn't a verification link (it should look like xmpp:name@server?omemo-sid-123=...). Nothing was verified.");
+        return;
+      }
+      if (jid !== peerJid && jid !== ourJid) {
+        say(conversation, `That link is for ${jid}, not ${peerJid}. Open the chat with ${jid} and paste it there. Nothing was verified.`);
+        return;
+      }
+    } else {
+      const hex = hexOf(text);
+      if (!hex) {
+        say(conversation, "That isn't a fingerprint (64 letters and digits, spaces allowed) or a verification link. Nothing was verified.");
+        return;
+      }
+      wanted = [{ jid: null, deviceId: null, hex }];
+    }
+    (async () => {
+      const done = [];
+      const mismatched = [];
+      for (const w of wanted) {
+        const jids = w.jid ? [w.jid] : [peerJid, ourJid];
+        let found = false;
+        for (const jid of jids) {
+          const ids = w.deviceId !== null ? [w.deviceId].filter((id) => deviceKnown(store, jid, id)) : listedDevices(store, jid);
+          for (const id of ids) {
+            let fp;
+            try {
+              fp = await fingerprintOf(omemo, jid, id);
+            } catch (e) {
+              log(`verify: no key for ${jid} device ${id}: ${e?.message ?? e}`);
+              continue;
+            }
+            if (fp.replace(/ /g, "") === w.hex) {
+              store.setTrust(jid, fp, "verified");
+              done.push(`${jid === ourJid ? "Your" : `${jid}'s`} device ${id} (${fp})`);
+              found = true;
+            } else if (w.deviceId !== null) {
+              mismatched.push(`device ${id}'s key is ${fp}`);
+              found = true;
+            }
+          }
+        }
+        if (!found && w.deviceId !== null) {
+          mismatched.push(`there's no device ${w.deviceId}`);
+        }
+      }
+      if (done.length) {
+        notifyConversation(conversation);
+      }
+      const lines = [];
+      if (done.length) {
+        lines.push(`${done.join(", ")} ${done.length === 1 ? "is" : "are"} now verified.`);
+      }
+      if (mismatched.length) {
+        lines.push(`Not verified: the link doesn't match (${mismatched.join("; ")}).`);
+      }
+      if (!done.length && !mismatched.length) {
+        lines.push(`None of ${peerJid}'s devices (or yours) has that fingerprint. Nothing was verified. Type /omemo to see their fingerprints.`);
+      }
+      say(conversation, lines.join("\n"));
+    })().catch((e) => say(conversation, `Couldn't verify: ${e?.message ?? e}`));
+  }
+
+  /**
+   * The contact's devices not verified yet (distrusted ones left out), most
+   * recently heard from first, each with its fingerprint. Devices without
+   * published keys are skipped.
+   */
+  async function unverifiedDevices(omemo, jid) {
+    const store = omemo.store;
+    const last = (id) => store.lastMessageFrom(jid, id) ?? -1;
+    const out = [];
+    for (const id of listedDevices(store, jid).sort((a, b) => last(b) - last(a))) {
+      let fp;
+      try {
+        fp = await fingerprintOf(omemo, jid, id);
+      } catch (e) {
+        log(`verify: no key for ${jid} device ${id}: ${e?.message ?? e}`);
+        continue;
+      }
+      const state = store.trustOf(jid, fp);
+      if (state !== "verified" && state !== "distrusted") {
+        out.push({ id, fp });
+      }
+    }
+    return out;
+  }
+
+  /** The open 1:1 chat of `account` with `jid`, if any. */
+  function conversationWith(account, jid) {
+    return [...(account._conv?.values?.() ?? [])].find((c) => bare(c.to) === jid) ?? null;
+  }
+
+  /**
+   * Thunderbird's own Verify Identity (the contact's right-click menu, the
+   * Encryption Status menu, the contact tooltip): one device at a time, the
+   * fingerprint shown in Thunderbird's "They match / They don't match"
+   * window. Same shape as jsProtoHelper's _startVerification.
+   */
+  async function startVerification(account, peerJid) {
+    const omemo = accounts.get(account);
+    if (!omemo?.store) {
+      throw new Error("OMEMO isn't ready for this account yet.");
+    }
+    const pending = await unverifiedDevices(omemo, peerJid);
+    if (!pending.length) {
+      throw new Error(`${peerJid} has no devices left to verify.`);
+    }
+    const { id, fp } = pending[0];
+    const which = pending.length > 1 ? ` (1 of ${pending.length} devices not verified yet)` : "";
+    const tell = (text) => {
+      const conversation = conversationWith(account, peerJid);
+      if (conversation) {
+        say(conversation, text);
+      }
+    };
+    return {
+      subject: peerJid,
+      challenge: fp,
+      challengeDescription:
+        `Device ${id} of ${peerJid}${which}. Compare this with the fingerprint that device shows for itself: ` +
+        `in Conversations, Cheogram or Snikket it's the account's own OMEMO key; in OMEMO for Thunderbird, type /omemo and read "This Thunderbird".`,
+      handleResult(matches) {
+        safely("finishing a verification", () => {
+          const store = omemo.store;
+          if (store.deviceKey(peerJid, id) !== fp) {
+            tell(`Device ${id}'s key changed while you were comparing, so it wasn't verified. Try Verify Identity again.`);
+            return;
+          }
+          if (!matches) {
+            tell(`Device ${id} (${fp}) was not verified. If its key really is different, someone may be listening in; type /omemo distrust ${id} to stop encrypting to it.`);
+            return;
+          }
+          store.setTrust(peerJid, fp, "verified");
+          notifyConversations(account, peerJid);
+          const more = pending.length - 1;
+          tell(`${peerJid}'s device ${id} (${fp}) is now verified.${more ? ` ${more} more of their devices to go: choose Verify Identity again.` : ""}`);
+        });
+      },
+      cancel() {},
+      cancelPromise: new Promise(() => {}),
+    };
+  }
+
+  /**
+   * For the Encryption Status menu's Verify Identity item: "none" (not an
+   * XMPP 1:1 chat with OMEMO devices), "unverified" or "verified".
+   */
+  async function verifyState(conversation) {
+    if (!conv.isPrototypeOf(conversation) || !accounts.get(conversation._account)?.store) {
+      return "none";
+    }
+    const account = conversation._account;
+    const peerJid = bare(conversation.to);
+    if ((await lookUpDevices(account, peerJid)).found !== true) {
+      return "none";
+    }
+    return allVerified(account, peerJid) ? "verified" : "unverified";
+  }
+
+  /** The next device to verify in a chat, as startVerification gives it. */
+  function verification(conversation) {
+    if (!conv.isPrototypeOf(conversation)) {
+      return Promise.reject(new Error("Verify Identity works in XMPP one-to-one chats."));
+    }
+    return startVerification(conversation._account, bare(conversation.to));
+  }
+
+  // Thunderbird's Verify Identity for XMPP contacts (Thunderbird 117+:
+  // jsProtoHelper's account buddies call these).
+  const buddy = xmppBase.XMPPAccountBuddyPrototype;
+  if (states && buddy) {
+    patchOwn(buddy, "canVerifyIdentity", {
+      async value() {
+        const account = this._account;
+        if (!accounts.get(account)?.store) {
+          return false;
+        }
+        return (await lookUpDevices(account, bare(this.userName))).found === true;
+      },
+    });
+    patchOwn(buddy, "_identityVerified", {
+      async value() {
+        return Boolean(accounts.get(this._account)?.store) && allVerified(this._account, bare(this.userName));
+      },
+    });
+    patchOwn(buddy, "_startVerification", {
+      value() {
+        return startVerification(this._account, bare(this.userName));
+      },
+    });
   }
 
   /**
@@ -1211,6 +1460,8 @@ export function installBridge(tb) {
     runCommand,
     updateSettings,
     ownDevices,
+    verifyState,
+    verification,
     saveAll,
     addFeatures,
     watchStanzas,

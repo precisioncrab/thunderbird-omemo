@@ -279,6 +279,10 @@
       <td>Opens the QR code that verifies this Thunderbird on your phone (the "Verify on phone" tab).</td>
     </tr>
     <tr>
+      <th><code>/omemo verify</code> <var>fingerprint</var> or <var>link</var></th>
+      <td>Paste a fingerprint, or a verification link (<code>xmpp:...?omemo-sid-...</code>, which Conversations, Cheogram and Snikket share), that you got from the contact some safe way: in person, or over a channel you already trust. The device with that key is marked verified; if none has it, nothing changes.</td>
+    </tr>
+    <tr>
       <th><code>/omemo verify</code> <var>device</var> <var>fingerprint</var></th>
       <td>Marks a device as verified once you've compared its fingerprint (in the contact's app, or in person). The fingerprint is optional; if you give it, it must match. When all of a contact's devices are verified, the "Encryption Status" button at the right of the bar at the top of the chat reads "Private" (until then, "Unverified"). The small padlocks on messages only mean each message was encrypted.</td>
     </tr>
@@ -299,6 +303,9 @@
 
   <h3>Devices</h3>
   <p class="detail">Every app install is its own device with its own number: this Thunderbird, each phone app, and each reinstall. Old installs stay on the list until something removes them, so <code>/omemo</code> may show devices you no longer use. One that hasn't sent a message in a long time is most likely an old install. A device that has been silent for 90 days is left out when encrypting (unless all of that person's devices are), and <code>/omemo</code> says so; it's included again as soon as it sends a message. You can remove your own old installs with <code>/omemo remove</code>. Devices marked "older OMEMO" are apps such as Conversations and Cheogram; "newer OMEMO" devices usually show their app's name, such as "Thunderbird".</p>
+
+  <h3>Verify Identity</h3>
+  <p class="detail">The easiest way to verify a contact: click the "Encryption Status" button at the right of the bar at the top of the chat and choose <b>Verify Identity...</b> (or right-click the contact in the chat list). Thunderbird shows one of their devices' fingerprints; compare it with the fingerprint that device shows for itself (in Conversations, Cheogram or Snikket, the account's own OMEMO key; in OMEMO for Thunderbird, "This Thunderbird" in <code>/omemo</code>) and click whether they match. A contact with several devices takes one round per device; the button reads "Private" when all are verified. To have a phone verify this Thunderbird, scan the QR code on the "Verify on phone" tab.</p>
 
   <h3>Trust</h3>
   <p class="detail">Like Conversations: a contact's devices are trusted automatically until you verify one of them. After that, a new device of theirs isn't encrypted to until you trust or verify it, and the chat tells you when that happens. A device whose key changes is always reported in the chat.</p>

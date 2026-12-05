@@ -216,6 +216,20 @@ export function createFakeThunderbird(server) {
       return stanza.attributes.id ?? "id";
     },
   };
+  // Like jsProtoHelper's GenericAccountBuddyPrototype: Verify Identity is
+  // offered when _startVerification is a function.
+  const XMPPAccountBuddyPrototype = {
+    _startVerification: null,
+    async canVerifyIdentity() {
+      return typeof this._startVerification === "function";
+    },
+    async _identityVerified() {
+      return false;
+    },
+    async identityVerified() {
+      return (await this.canVerifyIdentity()) && (await this._identityVerified());
+    },
+  };
   const SupportedFeatures = ["http://jabber.org/protocol/disco#info", "http://jabber.org/protocol/muc"];
 
   function makeAccount(jid) {
@@ -250,9 +264,15 @@ export function createFakeThunderbird(server) {
     return conversation;
   }
 
+  /** `account`'s roster entry for `jid`, as Thunderbird's chat UI gets it. */
+  function makeBuddy(account, jid) {
+    return Object.assign(Object.create(XMPPAccountBuddyPrototype), { _account: account, userName: bareOf(jid) });
+  }
+
   return {
     calls,
-    xmppBase: { XMPPConversationPrototype, XMPPAccountPrototype },
+    xmppBase: { XMPPConversationPrototype, XMPPAccountPrototype, XMPPAccountBuddyPrototype },
+    makeBuddy,
     Stanza,
     SupportedFeatures,
     makeAccount,

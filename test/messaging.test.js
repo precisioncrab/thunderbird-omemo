@@ -596,7 +596,7 @@ test("mode 'manual' with /omemo on, off and default", async () => {
   conv.dispatchMessage("plain again");
   await until(() => plainSends(tb).length === 2, "the plaintext send");
   bridge.runCommand(conv, "nonsense");
-  assert.match(lastSaid(conv), /Usage: \/omemo \[on \| off \| default \| status \| help \| qr \| verify <device> \[fingerprint\] \| trust <device> \| distrust <device> \| remove <device>\]/);
+  assert.match(lastSaid(conv), /Usage: \/omemo \[on \| off \| default \| status \| help \| qr \| verify <fingerprint or link> \| verify <device> \[fingerprint\] \| trust <device> \| distrust <device> \| remove <device>\]/);
 });
 
 test("/omemo status shows the setting, this device's fingerprint and the contact's devices, labeled", async () => {
@@ -739,7 +739,7 @@ test("/omemo verify refuses devices that don't exist", async () => {
   bridge.runCommand(conv, "verify 12345");
   assert.match(lastSaid(conv), /There's no device 12345 for test2@example\.org/);
   bridge.runCommand(conv, "verify");
-  assert.equal(lastSaid(conv), "[OMEMO] Add a device number: /omemo verify <device>. Type /omemo to see the device numbers.");
+  assert.equal(lastSaid(conv), "[OMEMO] Add the device's fingerprint (or its verification link, or its number): /omemo verify <fingerprint>. Type /omemo to see the devices.");
 });
 
 test("/omemo qr and /omemo help open the add-on's page; ownDevices lists this Thunderbird's devices", async () => {
