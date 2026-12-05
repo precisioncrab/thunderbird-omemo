@@ -3,9 +3,9 @@
     "thunderbird-omemo@precisioncrab": {
       "updates": [
         {
-          "version": "0.1.14",
-          "update_link": "https://github.com/precisioncrab/thunderbird-omemo/releases/download/v0.1.14/thunderbird-omemo-0.1.14.xpi",
-          "update_hash": "sha256:96be730aebe976a5931b3bd1cf2d6690be2e5cb96ea6f3a3bc9dad1ad7e91a27",
+          "version": "0.1.15",
+          "update_link": "https://github.com/precisioncrab/thunderbird-omemo/releases/download/v0.1.15/thunderbird-omemo-0.1.15.xpi",
+          "update_hash": "sha256:655cf3c41cddde239e26c414daf4f92b01c97aaa356a9af1a0a42f6dd60dedd5",
           "applications": {
             "gecko": {
               "strict_min_version": "128.0"
