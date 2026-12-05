@@ -136,7 +136,7 @@
       <Version>
         <revision>0.1.15</revision>
         <created>2026-12-05</created>
-        <file-release rdf:resource='https://github.com/precisioncrab/thunderbird-omemo/releases/download/v0.1.14/thunderbird-omemo-0.1.14.xpi'/>
+        <file-release rdf:resource='https://github.com/precisioncrab/thunderbird-omemo/releases/download/v0.1.15/thunderbird-omemo-0.1.15.xpi'/>
       </Version>
     </release>
   </Project>
