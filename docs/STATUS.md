@@ -75,6 +75,11 @@ _Current state and session log, newest on top. The task list is `docs/TASKS.md`;
 
 ## Log
 
+### 2026-12-05
+
+- **Easier verification (test build 0.1.16, `ba49569`, 341 tests, not yet run in Thunderbird).** The maintainer found `/omemo verify <device> <fingerprint>` too much work. (1) Thunderbird's own Verify Identity, built for Matrix, now works for XMPP contacts: the add-on gives `XMPPAccountBuddyPrototype` `canVerifyIdentity`, `_identityVerified` and `_startVerification`, so the contact's right-click menu and tooltip offer it; the Experiment also adds "Verify Identity..." to the chat's Encryption Status menu (Thunderbird only puts OTR's verify there) and opens Thunderbird's `verify.xhtml` with the fingerprint. One device per round, most recently heard from first; "They don't match" changes nothing and says how to distrust; a key that changes during the comparison isn't verified. (2) `/omemo verify` takes a pasted fingerprint (spaces, capitals and the `05` prefix allowed) or a Conversations-style `xmpp:...?omemo-sid-...` link, no device number needed. (3) Instructions tab: a Verify Identity section. Untested parts: the Encryption Status menu item and the verify window itself (Experiment code, Thunderbird only).
+- **Found while testing the Claude bridge (not this add-on's bug):** a laptop's Thunderbird was on the twomemo device list only, not oldmemo, so oldmemo-only apps (Snikket, Conversations) couldn't encrypt to it. The add-on adds itself to both lists at start and re-adds itself when a push shows it dropped; why it was missing is still open (the maintainer's Error Console lines from that laptop will tell).
+
 ### 2026-12-03
 
 - Test build 0.1.15: `encryptMessage` gives an empty oldmemo message a random 12-byte IV (`emptyIv` in `src/crypto/payload.js`), and `buildEncrypted` refuses an oldmemo message without one. Reading stays lenient, since versions up to 0.1.14 left it out. Also fixed: the forged carbon test failed about 1 run in 100, when both rounds picked the same one-time prekey.
