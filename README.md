@@ -107,9 +107,9 @@ but only the versions below have actually been tried.
 | 128 ESR, 140 ESR | | | Not tested yet |
 | 157, 159 and later | | | Not tested yet |
 
-If you run it on another version, please open an
-[issue](https://github.com/precisioncrab/thunderbird-omemo/issues) saying whether it
-loaded and whether encrypted messages went through both ways.
+If you run it on another version, please post in
+[Discussions](https://github.com/precisioncrab/thunderbird-omemo/discussions) saying
+whether it loaded and whether encrypted messages went through both ways.
 
 ## Scope (v1)
 
@@ -221,4 +221,7 @@ npm test
 Crypto modules are checked against known-answer vectors in `test/vectors/`, which
 `tools/gen-vectors/` generates from MIT-licensed reference implementations.
 `npm run package` builds the `.xpi` into `dist/`. `docs/HANDOFF.md` covers the layout
-and conventions. Bug reports are welcome as GitHub issues.
+and conventions. Bug reports are welcome as GitHub
+[issues](https://github.com/precisioncrab/thunderbird-omemo/issues); questions, ideas
+and other comments go in
+[Discussions](https://github.com/precisioncrab/thunderbird-omemo/discussions).

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions, ideas and comments
+    url: https://github.com/precisioncrab/thunderbird-omemo/discussions
+    about: Issues are for bugs in the add-on. Everything else goes in Discussions.
