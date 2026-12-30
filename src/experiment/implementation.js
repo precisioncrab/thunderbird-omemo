@@ -590,7 +590,7 @@ this.omemoXmpp = class extends ExtensionCommon.ExtensionAPI {
             IMServices.cmd.registerCommand({
               name: "omemo",
               get helpString() {
-                return "omemo [on|off|default|status|help|qr|verify|trust|distrust|remove]: OMEMO encryption for this chat. /omemo help opens the instructions for each command. Without a word, shows the status, devices and fingerprints.";
+                return "omemo [on|off|default|status|help|qr|verify|trust|distrust|reset|remove]: OMEMO encryption for this chat. /omemo help opens the instructions for each command. Without a word, shows the status, devices and fingerprints.";
               },
               usageContext: IMServices.cmd.COMMAND_CONTEXT.IM,
               priority: IMServices.cmd.COMMAND_PRIORITY.PRPL,

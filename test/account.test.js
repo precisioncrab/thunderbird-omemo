@@ -76,6 +76,29 @@ test("first connect: new keys, our device on both lists, both bundles published 
   assert.match(alice.lines.join("\n"), /created OMEMO keys.*\n.*OMEMO ready for alice@example\.org/);
 });
 
+test("first connect: new keys are saved before anything is published, and not published if they can't be", async () => {
+  const server = createFakePepServer();
+  const file = memoryFile();
+  let published = null;
+  const write = file.write;
+  file.write = async (t) => {
+    published ??= server.log.filter((l) => l.iq.includes('type="set"')).length;
+    await write(t);
+  };
+  await account(server, "alice@example.org", file).start();
+  assert.equal(published, 0, "saved first");
+
+  const failing = memoryFile();
+  failing.write = async () => {
+    throw new Error("disk full");
+  };
+  const before = server.log.length;
+  const bob = account(server, "bob@example.org", failing);
+  await assert.rejects(bob.start(), /couldn't be saved/);
+  assert.equal(server.log.slice(before).some((l) => l.iq.includes('type="set"')), false, "no device is published");
+  assert.equal(bob.store, null, "and OMEMO isn't ready");
+});
+
 test("reconnect: same keys from the saved store, nothing new created", async () => {
   const server = createFakePepServer();
   const file = memoryFile();

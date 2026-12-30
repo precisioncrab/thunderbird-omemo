@@ -313,11 +313,15 @@
       <td>Stops encrypting to a device, and marks its messages with a warning.</td>
     </tr>
     <tr>
+      <th><code>/omemo reset</code> <var>device</var></th>
+      <td>Starts a new encrypted session with a device, for when its messages keep showing "couldn't be decrypted". The add-on also does this by itself, but at most every ten minutes, and less often if it doesn't help. Your keys, fingerprints and verifications stay the same. A message that couldn't be read has to be sent again.</td>
+    </tr>
+    <tr>
       <th><code>/omemo remove</code> <var>device</var></th>
       <td>Takes one of your own old installs off your account's device list, so it stops getting copies of your messages. Only works for your own devices, not this Thunderbird. If that app is still in use, it adds itself back the next time it connects.</td>
     </tr>
   </table>
-  <p class="detail"><var>device</var> is a device number from <code>/omemo</code>. <code>verify</code>, <code>trust</code> and <code>distrust</code> work for the contact's devices and for your own other devices.</p>
+  <p class="detail"><var>device</var> is a device number from <code>/omemo</code>. <code>verify</code>, <code>trust</code>, <code>distrust</code> and <code>reset</code> work for the contact's devices and for your own other devices.</p>
 
   <h3>Devices</h3>
   <p class="detail">Every app install is its own device with its own number: this Thunderbird, each phone app, and each reinstall. Old installs stay on the list until something removes them, so <code>/omemo</code> may show devices you no longer use. One that hasn't sent a message in a long time is most likely an old install. A device that has been silent for 90 days is left out when encrypting (unless all of that person's devices are), and <code>/omemo</code> says so; it's included again as soon as it sends a message. You can remove your own old installs with <code>/omemo remove</code>. Devices marked "older OMEMO" are apps such as Conversations and Cheogram; "newer OMEMO" devices usually show their app's name, such as "Thunderbird".</p>

@@ -596,7 +596,7 @@ test("mode 'manual' with /omemo on, off and default", async () => {
   conv.dispatchMessage("plain again");
   await until(() => plainSends(tb).length === 2, "the plaintext send");
   bridge.runCommand(conv, "nonsense");
-  assert.match(lastSaid(conv), /Usage: \/omemo \[on \| off \| default \| status \| help \| qr \| verify <fingerprint or link> \| verify <device> \[fingerprint\] \| trust <device> \| distrust <device> \| remove <device>\]/);
+  assert.match(lastSaid(conv), /Usage: \/omemo \[on \| off \| default \| status \| help \| qr \| verify <fingerprint or link> \| verify <device> \[fingerprint\] \| trust <device> \| distrust <device> \| reset <device> \| remove <device>\]/);
 });
 
 test("/omemo status shows the setting, this device's fingerprint and the contact's devices, labeled", async () => {

@@ -81,6 +81,21 @@ const MAINTAIN_EVERY_MS = 6 * 60 * 60 * 1000;
  */
 export const STALE_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
 
+/**
+ * When messages from a device can't be read any more, we start a new session
+ * with it, but not for every message, since anyone can send one that looks
+ * like that: again only after this long, and twice as long each further
+ * time, up to a day.
+ */
+export const REPAIR_WAIT_MS = 10 * 60 * 1000;
+const REPAIR_WAIT_MAX_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * How many of those new sessions per account and REPAIR_WAIT_MS may be with
+ * devices that never used OMEMO with us before.
+ */
+export const MAX_REPAIRS_UNKNOWN = 10;
+
 /** The <body> other clients show when they can't decrypt. */
 export const FALLBACK_BODY = "This message is OMEMO encrypted, and your client can't decrypt it.";
 
@@ -304,6 +319,10 @@ export function installBridge(tb) {
       sendIq: createSendIq(account, { Stanza, setTimer, clearTimer }),
       fileAccess: fileAccessFor(jid),
       log,
+      onSaving: (problem) => safely("telling about saving the keys", () => tellAccount(account, problem === null
+        ? `The encryption keys for ${jid} are saved again.`
+        : `Warning: the encryption keys for ${jid} couldn't be saved (${problem}). Encrypted chats go on, but if this lasts until Thunderbird closes, `
+          + "messages may be unreadable afterwards. Check that the disk isn't full. The add-on keeps trying.")),
       saverOptions: { setTimer, clearTimer },
     });
     accounts.set(account, omemo);
@@ -346,7 +365,7 @@ export function installBridge(tb) {
    */
   async function saveAll() {
     const saves = [...accounts].map(([account, omemo]) =>
-      omemo.stop().catch((e) => log(`ERROR: saving OMEMO keys for ${bareJidOf(account)} failed: ${e?.message ?? e}`)));
+      omemo.save().catch((e) => log(`ERROR: saving OMEMO keys for ${bareJidOf(account)} failed: ${e?.message ?? e}`)));
     await Promise.all([...saves, ...pendingSaves]);
   }
 
@@ -686,6 +705,96 @@ export function installBridge(tb) {
   }
 
   /**
+   * Starts a new session with a device although we may have one, and tells
+   * the device with an empty message. The caller has checked that we trust
+   * the bundle's key.
+   */
+  function startNewSession(account, ns, jid, deviceId, bundle) {
+    const { encrypted, skipped } = encryptMessage(accounts.get(account).store, ns, {
+      ourJid: bareJidOf(account),
+      body: null,
+      recipients: [{ jid, deviceId, bundle, fresh: true }],
+    });
+    if (!encrypted.keys.length) {
+      throw new Error(skipped[0]?.reason ?? "nothing to encrypt for");
+    }
+    sendEncryptedStanza(account, jid, [{ ns, encrypted }], false);
+    log(`started a new ${ns} session with ${jid} device ${deviceId}`);
+  }
+
+  // When we last started a session because messages couldn't be read:
+  // "<our jid> <ns> <jid> <device>" -> { at, wait }, and per account the
+  // times it was for a device that hadn't used OMEMO with us before.
+  const repairs = new Map();
+  const unknownRepairs = new Map();
+
+  /** Whether a repair with this device may start now; if so, it's counted. */
+  function mayRepair(store, ourJid, ns, jid, deviceId) {
+    const key = `${ourJid} ${ns} ${jid} ${deviceId}`;
+    const time = now();
+    const last = repairs.get(key);
+    if (last && time - last.at < last.wait) {
+      return false;
+    }
+    if (!store.session(ns, jid, deviceId) && store.deviceKey(jid, deviceId) === null) {
+      const recent = (unknownRepairs.get(ourJid) ?? []).filter((t) => time - t < REPAIR_WAIT_MS);
+      if (recent.length >= MAX_REPAIRS_UNKNOWN) {
+        return false;
+      }
+      unknownRepairs.set(ourJid, [...recent, time]);
+    }
+    const again = last && time - last.at < REPAIR_WAIT_MAX_MS;
+    repairs.set(key, { at: time, wait: again ? Math.min(last.wait * 2, REPAIR_WAIT_MAX_MS) : REPAIR_WAIT_MS });
+    return true;
+  }
+
+  /**
+   * After a message from this device that no session of ours can read: starts
+   * a new session, so the next ones can be read. Only with a device on the
+   * sender's list, whose published key is the one we know (or its first) and
+   * that we encrypt to anyway; otherwise the user decides (/omemo reset).
+   */
+  async function repairSession(account, ns, jid, deviceId, peerJid) {
+    const omemo = accounts.get(account);
+    const store = omemo.store;
+    const ourJid = bareJidOf(account);
+    if (!mayRepair(store, ourJid, ns, jid, deviceId)) {
+      return;
+    }
+    const no = (why) => log(`no new ${ns} session with ${jid} device ${deviceId}: ${why}`);
+    const listed = jid === ourJid ? store.devices(ns, ourJid) : await omemo.getDevices(ns, jid);
+    if (!listed.some((d) => d.id === deviceId)) {
+      no("it isn't on the device list");
+      return;
+    }
+    const bundle = await omemo.getBundle(ns, jid, deviceId);
+    if (accounts.get(account) !== omemo) {
+      return; // disconnected meanwhile
+    }
+    if (!bundle) {
+      no("it hasn't published its keys");
+      return;
+    }
+    const fingerprint = formatFingerprint(bundle.identityKey.curve25519);
+    if (![null, fingerprint].includes(store.deviceKey(jid, deviceId))) {
+      no("its published key isn't the one we know");
+      return;
+    }
+    const decision = decideTrust(store, jid, deviceId, fingerprint);
+    showOrKeep(account, peerJid, jid, decision.notices.map(noticeText));
+    if (!decision.use) {
+      no(`its key is ${decision.state}`);
+      return;
+    }
+    startNewSession(account, ns, jid, deviceId, bundle);
+    const conversation = conversationWith(account, peerJid);
+    if (conversation) {
+      say(conversation, `Started a new encrypted session with ${jid === ourJid ? "your" : `${jid}'s`} device ${deviceId}, because its last message couldn't be read. `
+        + (jid === ourJid ? "You can still read that message on that device." : "If something is missing, ask them to send it again."));
+    }
+  }
+
+  /**
    * What's wrong with a Message Carbon, if anything (XEP-0280 section 11).
    * Only our own account sends us carbons (no "from" means our own account,
    * RFC 6120 8.1.2.1), and only of our own messages: a "sent" one is from us,
@@ -800,6 +909,10 @@ export function installBridge(tb) {
       failed = true;
       text = e instanceof OmemoError ? DECRYPT_NOTICES[e.code] : `[OMEMO] This message couldn't be read: ${e?.message ?? e}`;
       log(`couldn't decrypt a message from ${bare(sender)}: ${e?.message ?? e}`);
+      if (e?.needsNewSession) {
+        repairSession(account, chosen.namespace, bare(sender), chosen.sid, peerJid)
+          .catch((err) => log(`starting a new session with ${bare(sender)} device ${chosen.sid} failed: ${err?.message ?? err}`));
+      }
     }
     // Swap the fallback body (and any HTML version) for what we decrypted.
     target.children = target.children.filter((c) => c.type === "text" || (c.localName !== "body" && c.localName !== "html"));
@@ -1049,6 +1162,20 @@ export function installBridge(tb) {
     }
   }
 
+  /**
+   * Shows a line about one of our accounts in its open one-to-one chats, or
+   * keeps it for the next message.
+   */
+  function tellAccount(account, line) {
+    const open = [...(account._conv?.values?.() ?? [])].filter((c) => conv.isPrototypeOf(c));
+    for (const conversation of open) {
+      say(conversation, line);
+    }
+    if (!open.length) {
+      accounts.get(account)?.store?.keepNotice(bareJidOf(account), line);
+    }
+  }
+
   /** The lines showOrKeep kept that belong in a chat with peerJid; they're then forgotten. */
   function keptNotices(store, ourJid, peerJid) {
     return [...new Set([peerJid, ourJid])].flatMap((jid) => store.takeNotices(jid));
@@ -1094,6 +1221,10 @@ export function installBridge(tb) {
       removeOwnDevice(conversation, omemo, deviceArg);
       return true;
     }
+    if (verb === "reset") {
+      resetSession(conversation, omemo, peerJid, deviceArg);
+      return true;
+    }
     if (mode === null && word !== "" && word !== "status") {
       say(conversation, "This build doesn't let you change encryption per chat.");
       return true;
@@ -1110,7 +1241,7 @@ export function installBridge(tb) {
       return true;
     }
     if (word !== "" && word !== "status") {
-      say(conversation, "Usage: /omemo [on | off | default | status | help | qr | verify <fingerprint or link> | verify <device> [fingerprint] | trust <device> | distrust <device> | remove <device>]. Type /omemo help for what each one does.");
+      say(conversation, "Usage: /omemo [on | off | default | status | help | qr | verify <fingerprint or link> | verify <device> [fingerprint] | trust <device> | distrust <device> | reset <device> | remove <device>]. Type /omemo help for what each one does.");
       return true;
     }
     // Status, once we know the contact's devices.
@@ -1232,10 +1363,8 @@ export function installBridge(tb) {
       verifyPasted(conversation, omemo, peerJid, `${deviceArg}${fingerprintArg}`);
       return;
     }
-    const deviceId = Number(deviceArg);
-    const jid = deviceKnown(store, peerJid, deviceId) ? peerJid : deviceKnown(store, ourJid, deviceId) ? ourJid : null;
-    if (!Number.isInteger(deviceId) || jid === null) {
-      say(conversation, `There's no device ${deviceArg} for ${peerJid} (or for you). Type /omemo to see the device numbers.`);
+    const { jid, deviceId } = findDevice(conversation, store, peerJid, deviceArg) ?? {};
+    if (!jid) {
       return;
     }
     (async () => {
@@ -1254,6 +1383,73 @@ export function installBridge(tb) {
       notifyConversation(conversation);
       say(conversation, `${which} is now ${TRUST_DESCRIPTIONS[state]}.`);
     })().catch((e) => say(conversation, `Couldn't ${verb} device ${deviceId}: ${e?.message ?? e}`));
+  }
+
+  /**
+   * The device with this number, the contact's or one of our own; says so in
+   * the chat if there's none.
+   *
+   * @returns {{ jid: string, deviceId: number }|null}
+   */
+  function findDevice(conversation, store, peerJid, deviceArg) {
+    const ourJid = bareJidOf(conversation._account);
+    const deviceId = Number(deviceArg);
+    const jid = [peerJid, ourJid].find((j) => deviceKnown(store, j, deviceId));
+    if (!Number.isInteger(deviceId) || !jid) {
+      say(conversation, `There's no device ${deviceArg} for ${peerJid} (or for you). Type /omemo to see the device numbers.`);
+      return null;
+    }
+    return { jid, deviceId };
+  }
+
+  /**
+   * /omemo reset <device>: starts a new session with a device of the
+   * contact's (or one of our own) from the keys it publishes. The old one is
+   * kept for messages still under way.
+   */
+  function resetSession(conversation, omemo, peerJid, deviceArg) {
+    const store = omemo.store;
+    const account = conversation._account;
+    const ourJid = bareJidOf(account);
+    if (!deviceArg) {
+      say(conversation, "Add a device number: /omemo reset <device>. Type /omemo to see the device numbers.");
+      return;
+    }
+    const { jid, deviceId } = findDevice(conversation, store, peerJid, deviceArg) ?? {};
+    if (!jid) {
+      return;
+    }
+    const which = `${jid === ourJid ? "your" : `${jid}'s`} device ${deviceId}`;
+    (async () => {
+      // The format we write to it in (as recipientsByNamespace picks it), and
+      // any other one it has written to us in.
+      const inUse = listedIn(store, jid, deviceId).filter((ns, i) => i === 0 || store.session(ns, jid, deviceId));
+      const bundles = [];
+      for (const ns of inUse) {
+        const bundle = await omemo.getBundle(ns, jid, deviceId);
+        if (bundle) {
+          bundles.push([ns, bundle]);
+        }
+      }
+      if (!bundles.length) {
+        throw new Error(inUse.length ? "it hasn't published its keys" : "it isn't on the device list any more");
+      }
+      if (accounts.get(account) !== omemo) {
+        throw new Error("the connection was lost");
+      }
+      for (const [ns, bundle] of bundles) {
+        const decision = decideTrust(store, jid, deviceId, formatFingerprint(bundle.identityKey.curve25519));
+        for (const notice of decision.notices) {
+          say(conversation, noticeText(notice));
+        }
+        if (!decision.use) {
+          throw new Error(`it isn't trusted. Type /omemo verify ${deviceId} or /omemo trust ${deviceId} first`);
+        }
+        startNewSession(account, ns, jid, deviceId, bundle);
+        repairs.set(`${ourJid} ${ns} ${jid} ${deviceId}`, { at: now(), wait: REPAIR_WAIT_MS });
+      }
+      say(conversation, `Started a new encrypted session with ${which}.`);
+    })().catch((e) => say(conversation, `No new session with ${which}: ${e?.message ?? e}.`));
   }
 
   /** The namespaces whose device list for `jid` has this device. */

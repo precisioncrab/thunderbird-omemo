@@ -297,6 +297,8 @@ export function encrypt(state, plaintext) {
  * @returns {Uint8Array} plaintext
  * @throws on malformed input, a failed MAC, bad padding, a replayed or
  *   too-old message, or too many skipped messages. The state is unchanged.
+ *   The error for a replayed or too-old message of the current chain has
+ *   `repeated: true`: nothing is wrong with the session then.
  */
 export function decrypt(state, framed, { random = randomBytes } = {}) {
   const profile = profileOf(state.namespace);
@@ -474,7 +476,7 @@ function messageKeyFor(state, profile, header, random) {
     throw new Error("Message uses a ratchet key we have no receiving chain for.");
   }
   if (header.n < state.nRecv) {
-    throw new Error("Duplicate or too-old message: its key is already used or gone.");
+    throw Object.assign(new Error("Duplicate or too-old message: its key is already used or gone."), { repeated: true });
   }
   skipMessageKeys(state, header.n);
 

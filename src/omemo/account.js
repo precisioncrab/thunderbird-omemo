@@ -49,14 +49,29 @@ export const DEVICE_LIST_MAX_AGE_MS = 60 * 60 * 1000;
  * @param {(line: string) => void} [options.log]
  * @param {(n: number) => Uint8Array} [options.random]
  * @param {() => number} [options.now]
+ * @param {(problem: string|null) => void} [options.onSaving] - for telling
+ *   the user: the key store couldn't be saved (once, not for every try), or
+ *   null once it's saved again.
  * @param {object} [options.saverOptions] - passed to createSaver.
  */
-export function createOmemoAccount({ jid, sendIq, fileAccess, log = () => {}, random, now, saverOptions = {} }) {
+export function createOmemoAccount({ jid, sendIq, fileAccess, log = () => {}, random, now, onSaving = () => {}, saverOptions = {} }) {
   const ourJid = bareJid(jid);
   const pep = createPep(sendIq);
   let store = null;
+  let unsaved = false; // onSaving was told about a failure
   const saver = createSaver(fileAccess, () => JSON.stringify(store.toJSON()), {
-    onError: (e) => log(`ERROR: saving the key store failed: ${e?.message ?? e}`),
+    onError: (e) => {
+      log(`ERROR: saving the key store failed: ${e?.message ?? e}`);
+      if (!unsaved) {
+        unsaved = true;
+        onSaving(String(e?.message ?? e));
+      }
+    },
+    onSaved: () => {
+      log("the key store is saved again");
+      unsaved = false;
+      onSaving(null);
+    },
     ...saverOptions,
   });
   const storeOptions = { onChange: () => saver.schedule(), ...(random ? { random } : {}), ...(now ? { now } : {}) };
@@ -131,6 +146,13 @@ export function createOmemoAccount({ jid, sendIq, fileAccess, log = () => {}, ra
       } else {
         const inUse = Object.values(lists).flatMap((l) => (l ?? []).map((d) => d.id));
         store = createStore({ avoidDeviceIds: inUse, ...storeOptions });
+        // Saved before anything is published: otherwise, if saving keeps
+        // failing, every connect leaves one more device on our lists.
+        if (!(await saver.flush())) {
+          await saver.close();
+          store = null;
+          throw new Error("the new keys couldn't be saved, so this device isn't published");
+        }
         created = true;
         log(`created OMEMO keys for ${ourJid}, device id ${store.deviceId}`);
       }
@@ -298,10 +320,17 @@ export function createOmemoAccount({ jid, sendIq, fileAccess, log = () => {}, ra
       await publishBundle(ns);
     },
 
-    /** Writes any pending store change now (on disconnect or shutdown). */
-    async stop() {
+    /** Writes any pending store change now (at shutdown). */
+    async save() {
       if (store) {
         await saver.flush();
+      }
+    },
+
+    /** On disconnect: writes any pending store change, and none after that. */
+    async stop() {
+      if (store) {
+        await saver.close();
       }
     },
   };

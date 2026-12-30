@@ -45,6 +45,8 @@ Cheogram chats in both directions. What's in place:
   the Signal X3DH spec suggests, while the identity key and fingerprints never change;
   devices silent for 90 days are left out when encrypting; and `/omemo remove` takes
   your own old installs off your device list.
+- A new session by itself (or with `/omemo reset`) when a device's messages can't be read
+  any more, for example after restoring an old Thunderbird profile.
 - Names for chat contacts from your address book: contacts that show only an address,
   such as SMS numbers through Cheogram, get the name on their address book card, matched
   by phone number in any format, or by chat or email address. Per account, on the options page's Chat contacts tab: off (the default),

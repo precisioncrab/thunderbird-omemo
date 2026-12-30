@@ -30,16 +30,27 @@
  *   state is what gets written.
  * @param {object} [options]
  * @param {number} [options.delayMs] - how long to wait for more changes.
- * @param {(e: Error) => void} [options.onError] - a failed write; the next
- *   change retries.
+ * @param {number} [options.retryMs] - after a failed write, how long until
+ *   the next try (a change or a flush tries sooner).
+ * @param {(e: Error) => void} [options.onError] - a failed write.
+ * @param {() => void} [options.onSaved] - the first good write after a
+ *   failed one.
  * @param {typeof setTimeout} [options.setTimer]
  * @param {typeof clearTimeout} [options.clearTimer]
- * @returns {{ schedule: () => void, flush: () => Promise<void> }}
+ * @returns {{ schedule: () => void, flush: () => Promise<boolean>, close: () => Promise<boolean> }}
  */
-export function createSaver(access, getText, { delayMs = 500, onError = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+export function createSaver(access, getText, { delayMs = 500, retryMs = 60000, onError = () => {}, onSaved = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   let timer = null;
   let dirty = false;
   let writing = null; // the in-flight write, if any
+  let failing = false; // the last write failed
+  let closed = false;
+
+  function writeAfter(ms) {
+    timer = setTimer(() => {
+      writeNow();
+    }, ms);
+  }
 
   async function writeNow() {
     timer = null;
@@ -49,15 +60,16 @@ export function createSaver(access, getText, { delayMs = 500, onError = () => {}
       await writing;
     }
     if (!dirty) {
-      return;
+      return true;
     }
     dirty = false;
+    let error = null;
     const current = (async () => {
       try {
         await access.write(getText());
       } catch (e) {
+        error = e ?? new Error("unknown error");
         dirty = true; // keep it for the next attempt
-        onError(e);
       }
     })();
     writing = current;
@@ -65,25 +77,55 @@ export function createSaver(access, getText, { delayMs = 500, onError = () => {}
     if (writing === current) {
       writing = null;
     }
+    if (error) {
+      failing = true;
+      onError(error);
+      if (timer === null && !closed) {
+        writeAfter(retryMs);
+        timer?.unref?.(); // Node (tests): don't keep the process alive
+      }
+    } else if (failing) {
+      failing = false;
+      onSaved();
+    }
+    return !error;
+  }
+
+  async function flush() {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+    return writeNow();
   }
 
   return {
     /** Marks the store changed and writes it after delayMs. */
     schedule() {
+      if (closed) {
+        return;
+      }
       dirty = true;
       if (timer === null) {
-        timer = setTimer(() => {
-          writeNow();
-        }, delayMs);
+        writeAfter(delayMs);
       }
     },
-    /** Writes any pending change now (e.g. on shutdown or disconnect). */
-    async flush() {
-      if (timer !== null) {
-        clearTimer(timer);
-        timer = null;
-      }
-      await writeNow();
+    /**
+     * Writes any pending change now (e.g. at shutdown).
+     *
+     * @returns {Promise<boolean>} whether everything is saved.
+     */
+    flush,
+    /**
+     * Writes any pending change, and nothing after that: once the account
+     * disconnects, its file may be loaded again by the next connection, and
+     * this copy is out of date.
+     */
+    async close() {
+      closed = true;
+      const saved = await flush();
+      dirty = false;
+      return saved;
     },
   };
 }

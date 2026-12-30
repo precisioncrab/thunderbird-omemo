@@ -140,6 +140,47 @@ test("a failed write is reported and retried on the next flush", async () => {
   assert.deepEqual(writes, ["data"]);
 });
 
+test("a failed write is tried again after a while, without waiting for another change", async () => {
+  const timers = manualTimers();
+  const log = [];
+  let fail = true;
+  const saver = createSaver({
+    write: async (t) => {
+      if (fail) {
+        throw new Error("disk full");
+      }
+      log.push(t);
+    },
+  }, () => "data", { ...timers, onError: (e) => log.push(e.message), onSaved: () => log.push("saved") });
+  saver.schedule();
+  assert.equal(await saver.flush(), false, "flush tells that it isn't saved");
+  assert.equal(timers.count, 1, "the next try");
+  timers.fire();
+  await settle();
+  fail = false;
+  assert.equal(timers.count, 1);
+  timers.fire();
+  await settle();
+  assert.deepEqual(log, ["disk full", "disk full", "data", "saved"]);
+  assert.equal(timers.count, 0);
+  assert.equal(await saver.flush(), true);
+});
+
+test("a closed saver writes what's pending, and nothing after that", async () => {
+  const timers = manualTimers();
+  const writes = [];
+  let state = "a";
+  const saver = createSaver({ write: async (t) => writes.push(t) }, () => state, timers);
+  saver.schedule();
+  await saver.close();
+  assert.deepEqual(writes, ["a"]);
+  state = "b";
+  saver.schedule();
+  timers.fire();
+  await saver.flush();
+  assert.deepEqual(writes, ["a"], "the account may have loaded the file again since");
+});
+
 test("store file names: the bare JID, lowercased, with odd characters percent-encoded", () => {
   assert.equal(storeFileName("Alice@Example.org/Thunderbird"), "alice@example.org.json");
   assert.equal(storeFileName("we ird\\na:me@host"), "we%20ird%5Cna%3Ame@host.json");

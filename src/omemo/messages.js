@@ -46,11 +46,15 @@ export class OmemoError extends Error {
    * @param {"not-for-this-device"|"no-session"|"unknown-signed-prekey"|"unknown-pre-key"|"decryption-failed"|"bad-payload"|"sender-mismatch"} code
    * @param {string} message
    * @param {unknown} [cause]
+   * @param {boolean} [needsNewSession] - no session of ours can read what
+   *   the device sends, and a new one would help. Nothing here is proven:
+   *   anyone can send a message that looks like this.
    */
-  constructor(code, message, cause) {
+  constructor(code, message, cause, needsNewSession = false) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = "OmemoError";
     this.code = code;
+    this.needsNewSession = needsNewSession;
   }
 }
 
@@ -60,6 +64,8 @@ export class OmemoError extends Error {
  * @property {number} deviceId
  * @property {ReturnType<import("./formats.js").parseBundle>} [bundle] -
  *   needed only for a device we have no session with yet.
+ * @property {boolean} [fresh] - start a new session from the bundle even if
+ *   there is one, which is then kept among the replaced ones.
  */
 
 /**
@@ -97,13 +103,13 @@ export function encryptMessage(store, ns, { ourJid, body, recipients }, { random
 
   const entries = [];
   const skipped = [];
-  for (const { jid, deviceId, bundle } of recipients) {
+  for (const { jid, deviceId, bundle, fresh = false } of recipients) {
     const peer = bareJid(jid);
     if (peer === us && deviceId === store.deviceId) {
       continue;
     }
     try {
-      let session = store.session(ns, peer, deviceId);
+      let session = fresh ? null : store.session(ns, peer, deviceId);
       if (!session) {
         if (!bundle) {
           throw new Error("no session and no bundle");
@@ -115,7 +121,11 @@ export function encryptMessage(store, ns, { ourJid, body, recipients }, { random
       if (kex) {
         data = x3dh.encodeKeyExchange(ns, { ...kex, identityKey: store.identityKeyPair().publicKey, message: data });
       }
-      store.setSession(ns, peer, deviceId, session);
+      if (fresh) {
+        store.useSession(ns, peer, deviceId, session, null);
+      } else {
+        store.setSession(ns, peer, deviceId, session);
+      }
       entries.push({ jid: ns === "twomemo" ? peer : null, rid: deviceId, kex: Boolean(kex), data });
     } catch (e) {
       skipped.push({ jid: peer, deviceId, reason: e?.message ?? String(e) });
@@ -183,11 +193,11 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
     } else {
       const spk = store.signedPreKey(ns, kex.signedPreKeyId);
       if (!spk) {
-        throw new OmemoError("unknown-signed-prekey", `The key exchange names signed prekey ${kex.signedPreKeyId}, which we don't have.`);
+        throw new OmemoError("unknown-signed-prekey", `The key exchange names signed prekey ${kex.signedPreKeyId}, which we don't have.`, undefined, true);
       }
       const pk = store.preKey(ns, kex.preKeyId);
       if (!pk) {
-        throw new OmemoError("unknown-pre-key", `The key exchange names pre key ${kex.preKeyId}, which is used up or unknown.`);
+        throw new OmemoError("unknown-pre-key", `The key exchange names pre key ${kex.preKeyId}, which is used up or unknown.`, undefined, true);
       }
       let handshake;
       try {
@@ -210,7 +220,7 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
     }
   } else {
     if (!existing.length) {
-      throw new OmemoError("no-session", "There's no session with the sending device; it needs to start one.");
+      throw new OmemoError("no-session", "There's no session with the sending device; it needs to start one.", undefined, true);
     }
     attempts = existing.map((was) => ({ was, session: copySession(was) }));
     framed = key.data;
@@ -219,6 +229,7 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
   let keyMaterial = null;
   let used;
   let failure; // the current session's, if none can read it
+  let repeated = false; // one of them has read this message before
   for (const attempt of attempts) {
     try {
       keyMaterial = doubleRatchet.decrypt(attempt.session.state, framed, { random });
@@ -226,10 +237,11 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
       break;
     } catch (e) {
       failure ??= e;
+      repeated ||= Boolean(e?.repeated);
     }
   }
   if (!used) {
-    throw new OmemoError("decryption-failed", "The message couldn't be decrypted (tampered, replayed or out of sync).", failure);
+    throw new OmemoError("decryption-failed", "The message couldn't be decrypted (tampered, replayed or out of sync).", failure, !repeated);
   }
   const { session, was } = used;
   // Any message from the peer confirms a session we started.
