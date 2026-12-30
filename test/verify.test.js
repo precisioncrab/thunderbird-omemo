@@ -159,7 +159,7 @@ test("several devices: one round each", async () => {
   const second = await bridge.verification(conv);
   assert.ok(expected.has(second.challenge));
   assert.notEqual(second.challenge, first.challenge);
-  assert.doesNotMatch(second.challengeDescription, /1 of/);
+  assert.doesNotMatch(second.challengeDescription, /\(1 of/); // a device number can end in 1
   second.handleResult(true);
   assert.equal(conv.encryptionState, STATES.TRUSTED);
 });
