@@ -13,7 +13,10 @@
  *     not encrypted to until the user trusts or verifies it. That stays so if
  *     the verified key is distrusted later.
  *   - A device that shows up with a different key than before is always
- *     reported ("key-changed"); the new key then follows the two rules above.
+ *     reported ("key-changed"), unless it's one the user verified or approved
+ *     before; the new key then follows the two rules above.
+ *   - A device's session isn't replaced by one with another key until that
+ *     key may be used (acceptsKey); until then messages go on to the old one.
  *   - "distrusted" keys are never encrypted to.
  *
  * Trust belongs to identity keys (by fingerprint), as in Conversations; the
@@ -58,7 +61,7 @@ export function decideTrust(store, jid, deviceId, fingerprint) {
   const notices = [];
   const previous = store.deviceKey(jid, deviceId);
   if (previous !== fingerprint) {
-    if (previous !== null) {
+    if (previous !== null && !isChosen(store.trustOf(jid, fingerprint))) {
       notices.push({ type: "key-changed", jid, deviceId, fingerprint, previous });
     }
     store.setDeviceKey(jid, deviceId, fingerprint);
@@ -72,6 +75,18 @@ export function decideTrust(store, jid, deviceId, fingerprint) {
     }
   }
   return { use: USABLE.has(state), state, notices };
+}
+
+/**
+ * Whether a device's session may be replaced by one with another key: only
+ * if we use that key, and a verified key only gives way to one the user
+ * chose too.
+ *
+ * @param {string|null} current - the trust state of the session's key.
+ * @param {string|null} next - that of the other key.
+ */
+export function acceptsKey(current, next) {
+  return USABLE.has(next) && !(current === "verified" && next === "blind");
 }
 
 /**
@@ -91,6 +106,11 @@ export function noticeText(notice) {
 /** @returns {boolean} whether a state is one we encrypt to. */
 export function isUsable(state) {
   return USABLE.has(state);
+}
+
+/** @returns {boolean} whether the user verified or approved the key, not just we. */
+export function isChosen(state) {
+  return state === "verified" || state === "trusted";
 }
 
 export { TRUST_STATES };

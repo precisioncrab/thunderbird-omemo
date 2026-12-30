@@ -281,18 +281,32 @@ export class OmemoStore {
     this.setSession(ns, jid, deviceId, record);
   }
 
+  /**
+   * Stores `record` beside the current session instead of in its place, after
+   * a message arrived on it that isn't reason enough to switch: its key isn't
+   * trusted. When there are too many, older sessions with another key than
+   * the current one's go first, then the oldest.
+   *
+   * @param {SessionRecord} record
+   * @param {SessionRecord|null} was - as for useSession.
+   */
+  keepSession(ns, jid, deviceId, record, was) {
+    const [current, ...others] = this.sessions(ns, jid, deviceId);
+    if (!current || current === was) {
+      throw new Error("There's no other session to keep this one beside.");
+    }
+    const kept = [sessionRecord(ns, record), ...others.filter((s) => s !== was)];
+    while (kept.length > MAX_REPLACED_SESSIONS) {
+      const other = kept.findLastIndex((s) => !sameBytes(s.peerIdentityKey, current.peerIdentityKey));
+      kept.splice(other > 0 ? other : kept.length - 1, 1);
+    }
+    this._data.replacedSessions.set(sessionKey(ns, jid, deviceId), kept);
+    this._changed();
+  }
+
   /** Stores or updates the current session; call after every encrypt (useSession after a decrypt). */
   setSession(ns, jid, deviceId, record) {
-    assertNamespace(ns);
-    if (record.state.namespace !== ns) {
-      throw new Error("The session belongs to a different namespace.");
-    }
-    this._data.sessions.set(sessionKey(ns, jid, deviceId), {
-      state: record.state,
-      peerIdentityKey: Uint8Array.from(record.peerIdentityKey),
-      pendingKeyExchange: record.pendingKeyExchange ?? null,
-      peerBaseKey: record.peerBaseKey ? Uint8Array.from(record.peerBaseKey) : null,
-    });
+    this._data.sessions.set(sessionKey(ns, jid, deviceId), sessionRecord(ns, record));
     this._changed();
   }
 
@@ -792,6 +806,24 @@ export function bareJid(jid) {
   }
   const slash = jid.indexOf("/");
   return (slash < 0 ? jid : jid.slice(0, slash)).toLowerCase();
+}
+
+/** A session as the store holds it, with byte strings of its own. */
+function sessionRecord(ns, record) {
+  assertNamespace(ns);
+  if (record.state.namespace !== ns) {
+    throw new Error("The session belongs to a different namespace.");
+  }
+  return {
+    state: record.state,
+    peerIdentityKey: Uint8Array.from(record.peerIdentityKey),
+    pendingKeyExchange: record.pendingKeyExchange ?? null,
+    peerBaseKey: record.peerBaseKey ? Uint8Array.from(record.peerBaseKey) : null,
+  };
+}
+
+function sameBytes(a, b) {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
 // Keys join fields with a space, which a bare JID can't contain.

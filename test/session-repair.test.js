@@ -12,17 +12,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as f from "../src/omemo/formats.js";
 import * as doubleRatchet from "../src/crypto/double-ratchet.js";
-import { parseXml } from "../src/omemo/xml.js";
 import { createStore } from "../src/omemo/store.js";
-import { decryptMessage } from "../src/omemo/messages.js";
-import { T1, T2, CAROL, setup, until, tick, bodies, said, lastSaid, fpOf, encryptedXml, chatStanza, carbonStanza, withFallback, reinstalled } from "./two-accounts.js";
+import { T1, T2, CAROL, setup, until, tick, bodies, said, lastSaid, fpOf, encryptedXml, chatStanza, carbonStanza, withFallback, reinstalled, publishPhone, readBy, messagesOf, emptyOnes } from "./two-accounts.js";
 
 const MINUTE = 60 * 1000;
 const UNREADABLE = /^\[OMEMO\] This message couldn't be decrypted/;
 const STARTED = /Started a new encrypted session with/;
-
-const messagesOf = (account) => account.sent.filter((x) => x.startsWith("<message"));
-const emptyOnes = (account) => messagesOf(account).filter((x) => !x.includes("<payload"));
 
 /** Two accounts that have written to each other, and a clock for the waits. */
 async function chatting() {
@@ -55,18 +50,6 @@ async function fromT2({ accounts, conv2 }, text) {
   conv2.dispatchMessage(text);
   await until(() => accounts[T1].received.length > before, `"${text}"`);
   return bodies(accounts[T1]).at(-1);
-}
-
-/** Publishes a phone (older OMEMO) as `jid`'s only device. */
-function publishPhone(server, jid, phone, others = []) {
-  server.put(jid, f.deviceListLocation("oldmemo").node, "current", f.buildDeviceList("oldmemo", [...others, { id: phone.deviceId }]));
-  server.put(jid, f.bundleLocation("oldmemo", phone.deviceId).node, "current", f.buildBundle("oldmemo", phone.bundle("oldmemo")));
-}
-
-/** What `phone` reads in a stanza we sent. */
-function readBy(phone, jid, xml) {
-  const element = parseXml(xml).children.find((c) => c.name === "encrypted" && c.ns === f.NS.oldmemo);
-  return decryptMessage(phone, f.parseEncrypted(element), { ourJid: jid, sender: `${T1}/Thunderbird` });
 }
 
 test("after more than 1000 messages that never arrived, the chat works again from the next message on", async () => {

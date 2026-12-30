@@ -28,7 +28,9 @@
  * the peer's side (4.10).
  *
  * Trust (milestone 5) isn't decided here: results carry the peer's
- * identity key for the caller to check.
+ * identity key for the caller to check. But before a session with another
+ * identity key takes the place of the current one, the caller is asked
+ * (acceptKey); if the answer is no, it's only kept beside it.
  */
 
 import * as keys from "../crypto/keys.js";
@@ -145,6 +147,8 @@ export function encryptMessage(store, ns, { ourJid, body, recipients }, { random
  * @property {boolean} sessionStarted - this message started a new session:
  *   send the device an empty message back (encryptMessage with body null)
  *   so it stops sending the key exchange.
+ * @property {boolean} current - we send on this message's session from now
+ *   on; false if acceptKey said no.
  * @property {number|null} preKeyUsed - a one-time pre key this used up; it
  *   is already removed and the store refilled, so republish the bundle.
  */
@@ -157,12 +161,16 @@ export function encryptMessage(store, ns, { ourJid, body, recipients }, { random
  * @param {object} context
  * @param {string} context.ourJid
  * @param {string} context.sender - the stanza's from (full or bare JID).
+ * @param {(peerIdentityKey: Uint8Array) => boolean} [context.acceptKey] -
+ *   whether the device's session may become one with this identity key, which
+ *   isn't the current session's. Asked once the message proved to be from
+ *   whoever has that key, and before anything is stored.
  * @param {object} [options]
  * @param {(n: number) => Uint8Array} [options.random]
  * @returns {Decrypted}
  * @throws {OmemoError}
  */
-export function decryptMessage(store, message, { ourJid, sender }, { random = randomBytes } = {}) {
+export function decryptMessage(store, message, { ourJid, sender, acceptKey = () => true }, { random = randomBytes } = {}) {
   const ns = message.namespace;
   assertNamespace(ns);
   const key = findOurKey(message, { jid: ourJid, deviceId: store.deviceId });
@@ -247,14 +255,22 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
   // Any message from the peer confirms a session we started.
   session.pendingKeyExchange = null;
 
+  const [currentSession] = existing;
+  const current = !currentSession || was === currentSession
+    || equalBytes(session.peerIdentityKey, currentSession.peerIdentityKey) || acceptKey(session.peerIdentityKey);
+
   // Commit before opening the payload: the ratchet has moved on either way.
-  store.useSession(ns, peer, deviceId, session, was);
+  if (current) {
+    store.useSession(ns, peer, deviceId, session, was);
+  } else {
+    store.keepSession(ns, peer, deviceId, session, was);
+  }
   if (preKeyUsed !== null) {
     store.removePreKey(ns, preKeyUsed);
     store.refillPreKeys(ns);
   }
 
-  const result = { body: null, peerIdentityKey: session.peerIdentityKey, sessionStarted, preKeyUsed };
+  const result = { body: null, peerIdentityKey: session.peerIdentityKey, sessionStarted, current, preKeyUsed };
   if (message.payload === null) {
     return result;
   }

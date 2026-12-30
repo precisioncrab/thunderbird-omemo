@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { installBridge, FALLBACK_BODY } from "../src/omemo/bridge.js";
 import { parseXml, serialize } from "../src/omemo/xml.js";
 import { createStore, OmemoStore } from "../src/omemo/store.js";
-import { encryptMessage } from "../src/omemo/messages.js";
+import { encryptMessage, decryptMessage } from "../src/omemo/messages.js";
 import * as f from "../src/omemo/formats.js";
 import { createFakePepServer } from "./fake-pep.js";
 import { createFakeThunderbird, parseToXmlNode } from "./fake-thunderbird.js";
@@ -95,6 +95,22 @@ export const bundleOf = (ns, store) => f.parseBundle(ns, parseXml(serialize(f.bu
 /** A fresh install that got the same device number as `store`. */
 export function reinstalled(store) {
   return OmemoStore.fromJSON({ ...createStore().toJSON(), deviceId: store.deviceId });
+}
+
+/** The messages an account sent, as text; emptyOnes: those without a payload. */
+export const messagesOf = (account) => account.sent.filter((x) => x.startsWith("<message"));
+export const emptyOnes = (account) => messagesOf(account).filter((x) => !x.includes("<payload"));
+
+/** Publishes a phone (older OMEMO) as `jid`'s only device, or beside `others`. */
+export function publishPhone(server, jid, phone, others = []) {
+  server.put(jid, f.deviceListLocation("oldmemo").node, "current", f.buildDeviceList("oldmemo", [...others, { id: phone.deviceId }]));
+  server.put(jid, f.bundleLocation("oldmemo", phone.deviceId).node, "current", f.buildBundle("oldmemo", phone.bundle("oldmemo")));
+}
+
+/** What `jid`'s `phone` reads in a stanza test1 sent; throws if it can't. */
+export function readBy(phone, jid, xml) {
+  const element = parseXml(xml).children.find((c) => c.name === "encrypted" && c.ns === f.NS.oldmemo);
+  return decryptMessage(phone, f.parseEncrypted(element), { ourJid: jid, sender: `${T1}/Thunderbird` });
 }
 
 /** The <encrypted> element, as text, of one message from `from`'s device to `to`'s. */

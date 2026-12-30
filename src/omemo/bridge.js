@@ -62,7 +62,7 @@ import { NS, buildEncrypted, parseEncrypted, namespaceOf, findOurKey } from "./f
 import { createSendIq, fromXmlNode, toXmlNode } from "./xmlnode.js";
 import { encryptMessage, decryptMessage, OmemoError } from "./messages.js";
 import { formatFingerprint, fingerprintOfWireKey, verificationUri } from "./fingerprint.js";
-import { decideTrust, noticeText, TRUST_DESCRIPTIONS } from "./trust.js";
+import { acceptsKey, decideTrust, isChosen, isUsable, noticeText, TRUST_DESCRIPTIONS } from "./trust.js";
 
 const NS_DISCO_INFO = "http://jabber.org/protocol/disco#info";
 const DEVICE_LIST_NODES = new Set([`${NS.oldmemo}.devicelist`, `${NS.twomemo}:devices`]);
@@ -95,6 +95,12 @@ const REPAIR_WAIT_MAX_MS = 24 * 60 * 60 * 1000;
  * devices that never used OMEMO with us before.
  */
 export const MAX_REPAIRS_UNKNOWN = 10;
+
+/**
+ * How often we look at the published keys of a device whose session has a
+ * key we don't encrypt to, in case it's the one we trust.
+ */
+const KEY_LOOKUP_WAIT_MS = 10 * 60 * 1000;
 
 /** The <body> other clients show when they can't decrypt. */
 export const FALLBACK_BODY = "This message is OMEMO encrypted, and your client can't decrypt it.";
@@ -546,12 +552,59 @@ export function installBridge(tb) {
     return stale.size < new Set(deviceIds).size ? stale : new Set();
   }
 
+  /** The fingerprint of the device's key in this session; null without one. */
+  const keyOf = (ns, session) => (session ? fingerprintOfWireKey(ns, session.peerIdentityKey) : null);
+  const usableKey = (store, jid, fingerprint) => fingerprint !== null && isUsable(store.trustOf(jid, fingerprint));
+  const chosenKey = (store, jid, fingerprint) => fingerprint !== null && isChosen(store.trustOf(jid, fingerprint));
+
+  // "<our jid> <ns> <jid> <device>" -> when to look at its published keys
+  // again (KEY_LOOKUP_WAIT_MS).
+  const nextKeyLookup = new Map();
+
+  /**
+   * The session we may send on: the current one, or if its key isn't one we
+   * encrypt to, a replaced one whose key the user verified or approved,
+   * which becomes the current one.
+   *
+   * @returns {object|null} null if there's none; the store is unchanged then.
+   */
+  function usableSession(store, ns, jid, deviceId) {
+    const current = store.session(ns, jid, deviceId);
+    if (usableKey(store, jid, keyOf(ns, current))) {
+      return current;
+    }
+    const session = store.sessions(ns, jid, deviceId).find((s) => chosenKey(store, jid, keyOf(ns, s))) ?? null;
+    if (session) {
+      store.useSession(ns, jid, deviceId, session, session);
+    }
+    return session;
+  }
+
+  /**
+   * Sets the user's trust in a device's key. If we have sessions with that
+   * device under several keys, the one with a key the user just chose is
+   * used from now on.
+   */
+  function setKeyTrust(store, ourJid, jid, deviceId, fingerprint, state) {
+    store.setTrust(jid, fingerprint, state);
+    for (const ns of ["twomemo", "oldmemo"]) {
+      nextKeyLookup.delete(`${ourJid} ${ns} ${jid} ${deviceId}`);
+      if (isUsable(state) && keyOf(ns, store.session(ns, jid, deviceId)) !== fingerprint) {
+        const session = store.sessions(ns, jid, deviceId).find((s) => keyOf(ns, s) === fingerprint);
+        if (session) {
+          store.useSession(ns, jid, deviceId, session, session);
+        }
+      }
+    }
+  }
+
   /**
    * The devices to encrypt for, grouped by the namespace each gets: twomemo
    * if it's on that JID's twomemo device list, otherwise oldmemo (4.2, per
    * device). Conversations-based clients such as Cheogram only speak
    * oldmemo, while our Thunderbird devices are on both lists, so one message
-   * can need both. Bundles are attached where there's no session yet.
+   * can need both. Bundles are attached where there's no session yet, or
+   * none with a key we encrypt to.
    */
   async function recipientsByNamespace(omemo, ourJid, peerJid) {
     const store = omemo.store;
@@ -573,12 +626,20 @@ export function installBridge(tb) {
     }
     for (const [ns, targets] of Object.entries(byNs)) {
       for (const t of targets) {
-        if (!store.session(ns, t.jid, t.deviceId)) {
-          try {
-            t.bundle = (await omemo.getBundle(ns, t.jid, t.deviceId)) ?? undefined;
-          } catch (e) {
-            log(`${ns}: no usable bundle for ${t.jid} device ${t.deviceId}: ${e?.message ?? e}`);
+        if (usableSession(store, ns, t.jid, t.deviceId)) {
+          continue;
+        }
+        if (store.session(ns, t.jid, t.deviceId)) {
+          const key = `${ourJid} ${ns} ${t.jid} ${t.deviceId}`;
+          if ((nextKeyLookup.get(key) ?? 0) > now()) {
+            continue;
           }
+          nextKeyLookup.set(key, now() + KEY_LOOKUP_WAIT_MS);
+        }
+        try {
+          t.bundle = (await omemo.getBundle(ns, t.jid, t.deviceId)) ?? undefined;
+        } catch (e) {
+          log(`${ns}: no usable bundle for ${t.jid} device ${t.deviceId}: ${e?.message ?? e}`);
         }
       }
     }
@@ -588,10 +649,16 @@ export function installBridge(tb) {
     const heldBack = [];
     for (const [ns, targets] of Object.entries(byNs)) {
       byNs[ns] = targets.filter((t) => {
+        if (usableSession(store, ns, t.jid, t.deviceId)) {
+          return true; // the device's latest message may have come with another key; that one waits
+        }
         const session = store.session(ns, t.jid, t.deviceId);
-        const fingerprint = session
-          ? fingerprintOfWireKey(ns, session.peerIdentityKey)
-          : t.bundle ? formatFingerprint(t.bundle.identityKey.curve25519) : null;
+        const published = t.bundle ? formatFingerprint(t.bundle.identityKey.curve25519) : null;
+        if (session && chosenKey(store, t.jid, published)) {
+          t.fresh = true; // the published key is the one the user chose: a new session with it
+          return true;
+        }
+        const fingerprint = keyOf(ns, session) ?? published;
         if (fingerprint === null) {
           return true; // no key to judge; encryptMessage reports it as unreachable
         }
@@ -776,7 +843,7 @@ export function installBridge(tb) {
       return;
     }
     const fingerprint = formatFingerprint(bundle.identityKey.curve25519);
-    if (![null, fingerprint].includes(store.deviceKey(jid, deviceId))) {
+    if (![null, fingerprint].includes(store.deviceKey(jid, deviceId)) && !chosenKey(store, jid, fingerprint)) {
       no("its published key isn't the one we know");
       return;
     }
@@ -871,12 +938,23 @@ export function installBridge(tb) {
     let empty = false;
     let failed = false;
     let untrusted = false;
+    let decision = null; // our trust in the key the message came with
+    const judge = (key) => {
+      decision ??= decideTrust(omemo.store, bare(sender), chosen.sid, fingerprintOfWireKey(chosen.namespace, key));
+      return decision;
+    };
+    // Before a session with another key takes the current one's place.
+    const acceptKey = (key) => {
+      const current = keyOf(chosen.namespace, omemo.store.session(chosen.namespace, bare(sender), chosen.sid));
+      const { state } = judge(key);
+      return acceptsKey(omemo.store.trustOf(bare(sender), current), state);
+    };
     try {
       if (!chosen) {
         throw new Error("the <encrypted> element is malformed");
       }
       const message = chosen;
-      const result = decryptMessage(omemo.store, message, { ourJid, sender });
+      const result = decryptMessage(omemo.store, message, { ourJid, sender, acceptKey });
       if (result.body === null) {
         empty = true;
       }
@@ -885,7 +963,7 @@ export function installBridge(tb) {
       log(`decrypted a ${message.namespace} ${empty ? "empty message" : "message"} from ${bare(sender)} device ${message.sid}`);
       // Trust (milestone 5): note new or changed keys, and don't vouch for a
       // message from a device we don't trust.
-      const decision = decideTrust(omemo.store, bare(sender), message.sid, fingerprintOfWireKey(message.namespace, result.peerIdentityKey));
+      judge(result.peerIdentityKey);
       if (empty) {
         // Nothing of it is shown, but what it tells us about keys is.
         safely("showing a notice", () => showOrKeep(account, peerJid, bare(sender), decision.notices.map(noticeText)));
@@ -899,7 +977,7 @@ export function installBridge(tb) {
           text = `${lines.join("\n")}\n${text}`;
         }
       }
-      if (result.sessionStarted && !isSent) {
+      if (result.sessionStarted && result.current && decision.use && !isSent) {
         safely("confirming a new session", () => sendEmptyMessage(account, message.namespace, bare(sender), message.sid));
       }
       if (result.preKeyUsed !== null) {
@@ -909,6 +987,9 @@ export function installBridge(tb) {
       failed = true;
       text = e instanceof OmemoError ? DECRYPT_NOTICES[e.code] : `[OMEMO] This message couldn't be read: ${e?.message ?? e}`;
       log(`couldn't decrypt a message from ${bare(sender)}: ${e?.message ?? e}`);
+      if (decision) {
+        safely("showing a notice", () => showOrKeep(account, peerJid, bare(sender), decision.notices.map(noticeText)));
+      }
       if (e?.needsNewSession) {
         repairSession(account, chosen.namespace, bare(sender), chosen.sid, peerJid)
           .catch((err) => log(`starting a new session with ${bare(sender)} device ${chosen.sid} failed: ${err?.message ?? err}`));
@@ -1256,11 +1337,11 @@ export function installBridge(tb) {
           : `Messages to ${peerJid} are ${wants === "yes" || (wants === "if-devices" && knownToHaveDevices(account, peerJid)) ? "encrypted" : "not encrypted"}.`,
         `This Thunderbird: device ${store.deviceId}, fingerprint ${formatFingerprint(store.identityKeyPair().publicKey.curve25519)}`,
       ];
-      const contact = deviceLines(store, peerJid);
+      const contact = deviceLines(store, peerJid, conversation);
       lines.push(contact.length ? `${peerJid}'s devices:`
         : found === null ? `${peerJid}'s OMEMO devices couldn't be looked up just now (${error}).`
           : `${peerJid} has no OMEMO devices.`, ...contact);
-      const own = deviceLines(store, ourJid);
+      const own = deviceLines(store, ourJid, conversation);
       if (own.length) {
         // Not "(jid):", which Thunderbird turns into a frowning smiley.
         lines.push(`Your other devices, on ${ourJid}:`, ...own);
@@ -1273,12 +1354,23 @@ export function installBridge(tb) {
     return true;
   }
 
+  // The fingerprint each chat last showed for a device, for comparing:
+  // conversation -> "<jid> <device>" -> fingerprint. The notice about a
+  // changed key doesn't count: it can come while the user is comparing.
+  const shownKeys = new WeakMap();
+  function noteShown(conversation, jid, deviceId, fingerprint) {
+    if (!shownKeys.has(conversation)) {
+      shownKeys.set(conversation, new Map());
+    }
+    shownKeys.get(conversation).set(`${jid} ${deviceId}`, fingerprint);
+  }
+
   /**
    * One line per device a JID lists (other than this Thunderbird), most
    * recently heard from first: its number, label or namespace, when its last
-   * message came, fingerprint and trust.
+   * message came, fingerprint and trust. They're for showing in `conversation`.
    */
-  function deviceLines(store, jid) {
+  function deviceLines(store, jid, conversation) {
     const twomemo = store.devices("twomemo", jid);
     const oldmemo = store.devices("oldmemo", jid);
     const ids = [...new Set([...twomemo, ...oldmemo].map((d) => d.id))].filter((id) => id !== store.deviceId);
@@ -1295,7 +1387,15 @@ export function installBridge(tb) {
       const fp = store.deviceKey(jid, id);
       const trust = fp ? `${fp} (${TRUST_DESCRIPTIONS[store.trustOf(jid, fp)] ?? "unknown"})` : "fingerprint not known yet";
       const skipped = stale.has(id) ? `; left out when encrypting (silent over ${STALE_AFTER_MS / 86400000} days)` : "";
-      return `- device ${id}, ${kind}: ${heardFrom(store.lastMessageFrom(jid, id))}; ${trust}${skipped}`;
+      if (fp) {
+        noteShown(conversation, jid, id, fp);
+      }
+      // A key that waits for the user's decision, while we go on with the one before it.
+      const ns = listedIn(store, jid, id)[0];
+      const inUse = keyOf(ns, store.session(ns, jid, id));
+      const earlier = fp && !usableKey(store, jid, fp) && usableKey(store, jid, inUse)
+        ? `; messages still go to the key it had before, ${inUse} (${TRUST_DESCRIPTIONS[store.trustOf(jid, inUse)]})` : "";
+      return `- device ${id}, ${kind}: ${heardFrom(store.lastMessageFrom(jid, id))}; ${trust}${earlier}${skipped}`;
     });
   }
 
@@ -1370,7 +1470,16 @@ export function installBridge(tb) {
     (async () => {
       const fp = await fingerprintOf(omemo, jid, deviceId);
       if (verb === "verify" && fingerprintArg && fingerprintArg.replace(/\s/g, "") !== fp.replace(/ /g, "")) {
+        noteShown(conversation, jid, deviceId, fp);
         say(conversation, `That fingerprint doesn't match device ${deviceId}'s key (${fp}). Not verified.`);
+        return;
+      }
+      // By number, the user means the fingerprint they saw.
+      const shown = shownKeys.get(conversation)?.get(`${jid} ${deviceId}`) ?? fp;
+      if (verb !== "distrust" && !fingerprintArg && shown !== fp) {
+        noteShown(conversation, jid, deviceId, fp);
+        say(conversation, `Device ${deviceId}'s key has changed since its fingerprint was shown here, so nothing was ${verb === "verify" ? "verified" : "approved"}. `
+          + `It's now ${fp}. Compare that one, then type /omemo ${verb} ${deviceId} again.`);
         return;
       }
       const which = `${jid === ourJid ? "Your" : `${jid}'s`} device ${deviceId} (${fp})`;
@@ -1379,7 +1488,7 @@ export function installBridge(tb) {
         return;
       }
       const state = { verify: "verified", trust: "trusted", distrust: "distrusted" }[verb];
-      store.setTrust(jid, fp, state);
+      setKeyTrust(store, ourJid, jid, deviceId, fp, state);
       notifyConversation(conversation);
       say(conversation, `${which} is now ${TRUST_DESCRIPTIONS[state]}.`);
     })().catch((e) => say(conversation, `Couldn't ${verb} device ${deviceId}: ${e?.message ?? e}`));
@@ -1548,7 +1657,7 @@ export function installBridge(tb) {
               continue;
             }
             if (fp.replace(/ /g, "") === w.hex) {
-              store.setTrust(jid, fp, "verified");
+              setKeyTrust(store, ourJid, jid, id, fp, "verified");
               done.push(`${jid === ourJid ? "Your" : `${jid}'s`} device ${id} (${fp})`);
               found = true;
             } else if (w.deviceId !== null) {
@@ -1645,7 +1754,7 @@ export function installBridge(tb) {
             return;
           }
           if (!matches) {
-            store.setTrust(peerJid, fp, "distrusted");
+            setKeyTrust(store, bareJidOf(account), peerJid, id, fp, "distrusted");
             notifyConversations(account, peerJid);
             showOrKeep(account, peerJid, peerJid, [
               `${peerJid}'s device ${id} (${fp}) is now distrusted, because you said its fingerprint doesn't match: messages aren't encrypted to it, and someone may be listening in. `
@@ -1653,7 +1762,7 @@ export function installBridge(tb) {
             ]);
             return;
           }
-          store.setTrust(peerJid, fp, "verified");
+          setKeyTrust(store, bareJidOf(account), peerJid, id, fp, "verified");
           notifyConversations(account, peerJid);
           const more = pending.length - 1;
           tell(`${peerJid}'s device ${id} (${fp}) is now verified.${more ? ` ${more} more of their devices to go: choose Verify Identity again.` : ""}`);

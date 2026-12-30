@@ -96,6 +96,7 @@ for (const ns of keys.NAMESPACES) {
       body: null,
       peerIdentityKey: keys.encodeIdentityKey(ns, bob.store.identityKeyPair().publicKey),
       sessionStarted: false,
+      current: true,
       preKeyUsed: null,
     });
     const m3 = send(ns, alice, "Great, it works 👍", [bob]);
