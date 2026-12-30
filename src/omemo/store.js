@@ -57,6 +57,13 @@ export const SIGNED_PRE_KEY_KEEP_MS = 30 * DAY_MS;
  */
 export const TRUST_STATES = Object.freeze(["blind", "trusted", "verified", "undecided", "distrusted"]);
 
+/**
+ * How many sessions per device are kept after a newer one replaced them.
+ * When both sides start a session at the same moment, each replaces its own
+ * with the other's, so messages still arrive on the replaced one.
+ */
+export const MAX_REPLACED_SESSIONS = 5;
+
 /** How many lines keepNotice keeps per contact. */
 const MAX_KEPT_NOTICES = 10;
 
@@ -120,7 +127,7 @@ export function createStore({ avoidDeviceIds = [], random = randomBytes, now = D
     };
   }
   const store = new OmemoStore(
-    { deviceId, identityPrivateKey: identity.privateKey, namespaces, sessions: new Map(), devices: new Map(), encryption: new Map(), trust: new Map(), verifiedOnce: new Set(), deviceKeys: new Map(), lastMessages: new Map(), notices: new Map() },
+    { deviceId, identityPrivateKey: identity.privateKey, namespaces, sessions: new Map(), replacedSessions: new Map(), devices: new Map(), encryption: new Map(), trust: new Map(), verifiedOnce: new Set(), deviceKeys: new Map(), lastMessages: new Map(), notices: new Map() },
     { random, now, onChange }
   );
   store._changed();
@@ -243,12 +250,38 @@ export class OmemoStore {
     return missing;
   }
 
-  /** @returns {SessionRecord|null} */
+  /** @returns {SessionRecord|null} the current session, which we send on. */
   session(ns, jid, deviceId) {
     return this._data.sessions.get(sessionKey(ns, jid, deviceId)) ?? null;
   }
 
-  /** Stores or updates a session; call after every encrypt/decrypt. */
+  /**
+   * Every session with this device that a message may arrive on.
+   *
+   * @returns {SessionRecord[]} the current one first, then the ones newer
+   *   sessions replaced, latest first (at most MAX_REPLACED_SESSIONS).
+   */
+  sessions(ns, jid, deviceId) {
+    const current = this.session(ns, jid, deviceId);
+    return current ? [current, ...(this._data.replacedSessions.get(sessionKey(ns, jid, deviceId)) ?? [])] : [];
+  }
+
+  /**
+   * Makes `record` the current session, after a message arrived on it. The
+   * one that was current is kept among the replaced ones, the oldest of
+   * which is forgotten when there are too many.
+   *
+   * @param {SessionRecord} record
+   * @param {SessionRecord|null} was - the entry of sessions() that `record`
+   *   is the new state of, or null for a new session.
+   */
+  useSession(ns, jid, deviceId, record, was) {
+    const replaced = this.sessions(ns, jid, deviceId).filter((s) => s !== was).slice(0, MAX_REPLACED_SESSIONS);
+    this._data.replacedSessions.set(sessionKey(ns, jid, deviceId), replaced);
+    this.setSession(ns, jid, deviceId, record);
+  }
+
+  /** Stores or updates the current session; call after every encrypt (useSession after a decrypt). */
   setSession(ns, jid, deviceId, record) {
     assertNamespace(ns);
     if (record.state.namespace !== ns) {
@@ -263,7 +296,9 @@ export class OmemoStore {
     this._changed();
   }
 
+  /** Forgets the device's session, and the ones it replaced. */
   deleteSession(ns, jid, deviceId) {
+    this._data.replacedSessions.delete(sessionKey(ns, jid, deviceId));
     if (this._data.sessions.delete(sessionKey(ns, jid, deviceId))) {
       this._changed();
     }
@@ -446,6 +481,16 @@ export class OmemoStore {
         nextSignedPreKeyId: n.nextSignedPreKeyId,
       };
     }
+    const sessionJSON = (r) => ({
+      state: doubleRatchet.serializeState(r.state),
+      peerIdentityKey: b64(r.peerIdentityKey),
+      pendingKeyExchange: r.pendingKeyExchange && {
+        preKeyId: r.pendingKeyExchange.preKeyId,
+        signedPreKeyId: r.pendingKeyExchange.signedPreKeyId,
+        ephemeralKey: b64(r.pendingKeyExchange.ephemeralKey),
+      },
+      peerBaseKey: r.peerBaseKey && b64(r.peerBaseKey),
+    });
     return {
       version: STORE_VERSION,
       deviceId: this._data.deviceId,
@@ -457,14 +502,8 @@ export class OmemoStore {
           namespace: ns,
           jid,
           deviceId: Number(deviceId),
-          state: doubleRatchet.serializeState(r.state),
-          peerIdentityKey: b64(r.peerIdentityKey),
-          pendingKeyExchange: r.pendingKeyExchange && {
-            preKeyId: r.pendingKeyExchange.preKeyId,
-            signedPreKeyId: r.pendingKeyExchange.signedPreKeyId,
-            ephemeralKey: b64(r.pendingKeyExchange.ephemeralKey),
-          },
-          peerBaseKey: r.peerBaseKey && b64(r.peerBaseKey),
+          ...sessionJSON(r),
+          replaced: (this._data.replacedSessions.get(key) ?? []).map(sessionJSON),
         };
       }),
       devices: [...this._data.devices].map(([key, list]) => {
@@ -580,7 +619,25 @@ export class OmemoStore {
       };
     }
 
+    const sessionOf = (s, ns) => {
+      const state = doubleRatchet.deserializeState(s?.state);
+      if (state.namespace !== ns) {
+        fail("a session's state is from another namespace");
+      }
+      const kex = s.pendingKeyExchange;
+      return {
+        state,
+        peerIdentityKey: bytes(s.peerIdentityKey, ns === "oldmemo" ? 33 : 32, "a peer identity key"),
+        pendingKeyExchange: kex === null ? null : {
+          preKeyId: keyId(kex?.preKeyId, "a pending key exchange's pre key id"),
+          signedPreKeyId: keyId(kex.signedPreKeyId, "a pending key exchange's signed prekey id"),
+          ephemeralKey: bytes(kex.ephemeralKey, 32, "a pending key exchange's ephemeral key"),
+        },
+        peerBaseKey: s.peerBaseKey === null ? null : bytes(s.peerBaseKey, 32, "a peer base key"),
+      };
+    };
     const sessions = new Map();
+    const replacedSessions = new Map();
     if (!Array.isArray(data.sessions)) {
       fail("sessions must be an array");
     }
@@ -595,22 +652,12 @@ export class OmemoStore {
       if (sessions.has(key)) {
         fail("duplicate session");
       }
-      const state = doubleRatchet.deserializeState(s.state);
-      if (state.namespace !== s.namespace) {
-        fail("a session's state is from another namespace");
+      sessions.set(key, sessionOf(s, s.namespace));
+      // Sessions this one replaced, optional for older stores.
+      if (s.replaced !== undefined && (!Array.isArray(s.replaced) || s.replaced.length > MAX_REPLACED_SESSIONS)) {
+        fail("a session's replaced sessions");
       }
-      const ikLength = s.namespace === "oldmemo" ? 33 : 32;
-      const kex = s.pendingKeyExchange;
-      sessions.set(key, {
-        state,
-        peerIdentityKey: bytes(s.peerIdentityKey, ikLength, "a peer identity key"),
-        pendingKeyExchange: kex === null ? null : {
-          preKeyId: keyId(kex?.preKeyId, "a pending key exchange's pre key id"),
-          signedPreKeyId: keyId(kex.signedPreKeyId, "a pending key exchange's signed prekey id"),
-          ephemeralKey: bytes(kex.ephemeralKey, 32, "a pending key exchange's ephemeral key"),
-        },
-        peerBaseKey: s.peerBaseKey === null ? null : bytes(s.peerBaseKey, 32, "a peer base key"),
-      });
+      replacedSessions.set(key, (s.replaced ?? []).map((r) => sessionOf(r, s.namespace)));
     }
 
     const devices = new Map();
@@ -709,7 +756,7 @@ export class OmemoStore {
     }
 
     return new OmemoStore(
-      { deviceId: data.deviceId, identityPrivateKey: bytes(data.identityPrivateKey, 32, "identityPrivateKey"), namespaces, sessions, devices, encryption, trust, verifiedOnce, deviceKeys, lastMessages, notices },
+      { deviceId: data.deviceId, identityPrivateKey: bytes(data.identityPrivateKey, 32, "identityPrivateKey"), namespaces, sessions, replacedSessions, devices, encryption, trust, verifiedOnce, deviceKeys, lastMessages, notices },
       options
     );
   }

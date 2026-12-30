@@ -16,10 +16,16 @@
  * it carry the key exchange.
  *
  * Receiving: a key exchange starts a session, or, if it repeats the one
- * that started the current session, reuses it. Any message from the peer on
+ * that started a session we have, reuses it. Any message from the peer on
  * a session we started confirms it, so we stop sending the key exchange.
- * After starting a session from a key exchange the result asks for an
- * empty message back, which confirms it on the peer's side (4.10).
+ * When a new session replaces another, the replaced one is kept for a while
+ * (store.js): if both sides start at the same moment, each ends up sending
+ * on the session the other just replaced. So a message is tried on the
+ * current session first and then on the replaced ones, and the session it
+ * arrives on becomes the current one: we answer on what the peer used last,
+ * and both sides settle on one session. After starting a session from a key
+ * exchange the result asks for an empty message back, which confirms it on
+ * the peer's side (4.10).
  *
  * Trust (milestone 5) isn't decided here: results carry the peer's
  * identity key for the caller to check.
@@ -155,9 +161,11 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
   }
   const peer = bareJid(sender);
   const deviceId = message.sid;
-  const existing = store.session(ns, peer, deviceId);
+  const existing = store.sessions(ns, peer, deviceId);
 
-  let session;
+  // The sessions to try, each as { was: its entry in the store (null for a
+  // new one), session: a copy to work on }.
+  let attempts;
   let framed;
   let sessionStarted = false;
   let preKeyUsed = null;
@@ -169,8 +177,9 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
       throw new OmemoError("decryption-failed", "The key exchange is malformed.", e);
     }
     framed = kex.message;
-    if (existing?.peerBaseKey && equalBytes(existing.peerBaseKey, kex.ephemeralKey)) {
-      session = copySession(existing);
+    const repeated = existing.find((s) => s.peerBaseKey && equalBytes(s.peerBaseKey, kex.ephemeralKey));
+    if (repeated) {
+      attempts = [{ was: repeated, session: copySession(repeated) }];
     } else {
       const spk = store.signedPreKey(ns, kex.signedPreKeyId);
       if (!spk) {
@@ -187,34 +196,47 @@ export function decryptMessage(store, message, { ourJid, sender }, { random = ra
       } catch (e) {
         throw new OmemoError("decryption-failed", "The key exchange's keys are invalid.", e);
       }
-      session = {
-        state: doubleRatchet.initReceiver(ns, handshake, spk),
-        peerIdentityKey: keys.encodeIdentityKey(ns, kex.identityKey),
-        pendingKeyExchange: null,
-        peerBaseKey: kex.ephemeralKey,
-      };
+      attempts = [{
+        was: null,
+        session: {
+          state: doubleRatchet.initReceiver(ns, handshake, spk),
+          peerIdentityKey: keys.encodeIdentityKey(ns, kex.identityKey),
+          pendingKeyExchange: null,
+          peerBaseKey: kex.ephemeralKey,
+        },
+      }];
       sessionStarted = true;
       preKeyUsed = kex.preKeyId;
     }
   } else {
-    if (!existing) {
+    if (!existing.length) {
       throw new OmemoError("no-session", "There's no session with the sending device; it needs to start one.");
     }
-    session = copySession(existing);
+    attempts = existing.map((was) => ({ was, session: copySession(was) }));
     framed = key.data;
   }
 
-  let keyMaterial;
-  try {
-    keyMaterial = doubleRatchet.decrypt(session.state, framed, { random });
-  } catch (e) {
-    throw new OmemoError("decryption-failed", "The message couldn't be decrypted (tampered, replayed or out of sync).", e);
+  let keyMaterial = null;
+  let used;
+  let failure; // the current session's, if none can read it
+  for (const attempt of attempts) {
+    try {
+      keyMaterial = doubleRatchet.decrypt(attempt.session.state, framed, { random });
+      used = attempt;
+      break;
+    } catch (e) {
+      failure ??= e;
+    }
   }
+  if (!used) {
+    throw new OmemoError("decryption-failed", "The message couldn't be decrypted (tampered, replayed or out of sync).", failure);
+  }
+  const { session, was } = used;
   // Any message from the peer confirms a session we started.
   session.pendingKeyExchange = null;
 
   // Commit before opening the payload: the ratchet has moved on either way.
-  store.setSession(ns, peer, deviceId, session);
+  store.useSession(ns, peer, deviceId, session, was);
   if (preKeyUsed !== null) {
     store.removePreKey(ns, preKeyUsed);
     store.refillPreKeys(ns);
