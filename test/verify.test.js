@@ -112,19 +112,46 @@ test("Verify Identity isn't offered for a contact without OMEMO devices", async 
   assert.equal(await tb.makeBuddy(accounts[T1], NOBODY).canVerifyIdentity(), false);
 });
 
-test("several devices: one round each; They don't match changes nothing", async () => {
+test("They don't match: the device is distrusted, the chat says so, and messages go to the other devices only", async () => {
   const ctx = await setup();
-  const { bridge, conv, t1, t2 } = ctx;
+  const { accounts, bridge, conv, t1, t2 } = ctx;
+  const phone = addPhone(ctx);
+  const v = await bridge.verification(conv);
+  assert.equal(v.challenge, fpOf(t2), "the device heard from last comes first");
+  v.handleResult(false);
+  assert.equal(t1.trustOf(T2, fpOf(t2)), "distrusted");
+  assert.match(lastSaid(conv), new RegExp(`device ${t2.deviceId} \\(${fpOf(t2)}\\) is now distrusted.*/omemo trust ${t2.deviceId} to undo`));
+
+  conv.dispatchMessage("second");
+  await until(() => accounts[T1].sent.filter((x) => x.startsWith("<message") && x.includes("<payload")).length === 2, "the second message");
+  const second = accounts[T1].sent.filter((x) => x.startsWith("<message") && x.includes("<payload")).at(-1);
+  assert.ok(second.includes(`rid="${phone.deviceId}"`), "the phone gets it");
+  assert.ok(!second.includes(`rid="${t2.deviceId}"`), "the distrusted device doesn't");
+  assert.equal((await bridge.verification(conv)).challenge, fpOf(phone), "and isn't offered again");
+});
+
+test("They don't match with no open chat: the chat says so with the next message", async () => {
+  const { tb, accounts, conv, t1, t2 } = await setup();
+  const v = await tb.makeBuddy(accounts[T1], T2)._startVerification();
+  accounts[T1]._conv.delete(T2);
+  v.handleResult(false);
+  assert.equal(t1.trustOf(T2, fpOf(t2)), "distrusted");
+  assert.equal(lastSaid(conv), "");
+  const reopened = tb.makeConversation(accounts[T1], T2);
+  reopened.dispatchMessage("second");
+  await until(() => reopened.shown.some((m) => m.flags.error), "the answer");
+  assert.match(reopened.shown[0].text, /is now distrusted, because you said its fingerprint doesn't match/);
+});
+
+test("several devices: one round each", async () => {
+  const ctx = await setup();
+  const { bridge, conv, t2 } = ctx;
   const phone = addPhone(ctx);
   const expected = new Set([fpOf(t2), fpOf(phone)]);
 
   const first = await bridge.verification(conv);
   assert.match(first.challengeDescription, /\(1 of 2 devices not verified yet\)/);
   assert.ok(expected.has(first.challenge));
-  first.handleResult(false);
-  assert.match(lastSaid(conv), /was not verified\. If its key really is different, someone may be listening in; type \/omemo distrust \d+/);
-  assert.equal(t1.trustOf(T2, first.challenge), "blind", "trust unchanged");
-
   first.handleResult(true);
   assert.match(lastSaid(conv), /is now verified\. 1 more of their devices to go: choose Verify Identity again\.$/);
   assert.equal(conv.encryptionState, STATES.ENABLED, "not all verified yet");

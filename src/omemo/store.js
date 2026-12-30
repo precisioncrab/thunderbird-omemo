@@ -57,6 +57,9 @@ export const SIGNED_PRE_KEY_KEEP_MS = 30 * DAY_MS;
  */
 export const TRUST_STATES = Object.freeze(["blind", "trusted", "verified", "undecided", "distrusted"]);
 
+/** How many lines keepNotice keeps per contact. */
+const MAX_KEPT_NOTICES = 10;
+
 // fingerprint.js's form: 8 groups of 8 hex digits.
 const FINGERPRINT = /^([0-9a-f]{8} ){7}[0-9a-f]{8}$/;
 
@@ -117,7 +120,7 @@ export function createStore({ avoidDeviceIds = [], random = randomBytes, now = D
     };
   }
   const store = new OmemoStore(
-    { deviceId, identityPrivateKey: identity.privateKey, namespaces, sessions: new Map(), devices: new Map(), encryption: new Map(), trust: new Map(), deviceKeys: new Map(), lastMessages: new Map() },
+    { deviceId, identityPrivateKey: identity.privateKey, namespaces, sessions: new Map(), devices: new Map(), encryption: new Map(), trust: new Map(), verifiedOnce: new Set(), deviceKeys: new Map(), lastMessages: new Map(), notices: new Map() },
     { random, now, onChange }
   );
   store._changed();
@@ -342,13 +345,39 @@ export class OmemoStore {
       throw new Error(`Unknown trust state "${state}".`);
     }
     this._data.trust.set(`${bareJid(jid)} ${fingerprint}`, state);
+    if (state === "verified") {
+      this._data.verifiedOnce.add(bareJid(jid));
+    }
     this._changed();
   }
 
-  /** @returns {boolean} whether any of this contact's keys is verified. */
+  /**
+   * @returns {boolean} whether one of this contact's keys is verified, or was
+   *   once: distrusting that key later doesn't make their next key trusted
+   *   automatically again.
+   */
   hasVerified(jid) {
-    const prefix = `${bareJid(jid)} `;
-    return [...this._data.trust].some(([key, state]) => key.startsWith(prefix) && state === "verified");
+    return this._data.verifiedOnce.has(bareJid(jid));
+  }
+
+  /**
+   * Keeps a line about a contact's keys for the user until there's a chat to
+   * show it in (takeNotices). Only the last MAX_KEPT_NOTICES per contact.
+   */
+  keepNotice(jid, text) {
+    const key = bareJid(jid);
+    this._data.notices.set(key, [...(this._data.notices.get(key) ?? []), text].slice(-MAX_KEPT_NOTICES));
+    this._changed();
+  }
+
+  /** @returns {string[]} the lines kept for this contact, oldest first, which are then forgotten. */
+  takeNotices(jid) {
+    const key = bareJid(jid);
+    const lines = this._data.notices.get(key) ?? [];
+    if (this._data.notices.delete(key)) {
+      this._changed();
+    }
+    return lines;
   }
 
   /** @returns {string|null} the fingerprint we last saw for this device. */
@@ -445,6 +474,7 @@ export class OmemoStore {
       encryption: [...this._data.encryption],
       // The key is "<jid> <fingerprint>", and fingerprints contain spaces.
       trust: [...this._data.trust].map(([key, state]) => [key.slice(0, key.indexOf(" ")), key.slice(key.indexOf(" ") + 1), state]),
+      verifiedOnce: [...this._data.verifiedOnce],
       deviceKeys: [...this._data.deviceKeys].map(([key, fp]) => {
         const [jid, id] = splitKey(key);
         return [jid, Number(id), fp];
@@ -453,6 +483,7 @@ export class OmemoStore {
         const [jid, id] = splitKey(key);
         return [jid, Number(id), time];
       }),
+      notices: [...this._data.notices].map(([jid, lines]) => [jid, [...lines]]),
     };
   }
 
@@ -631,6 +662,17 @@ export class OmemoStore {
       }
       trust.set(`${jidOf(entry[0])} ${entry[1]}`, entry[2]);
     }
+    // Contacts verified at some time. Stores from before this was kept have
+    // no such list: there it's the contacts with a key that's verified now.
+    if (data.verifiedOnce !== undefined && !Array.isArray(data.verifiedOnce)) {
+      fail("verifiedOnce must be an array");
+    }
+    const verifiedOnce = new Set((data.verifiedOnce ?? []).map(jidOf));
+    for (const [key, state] of trust) {
+      if (state === "verified") {
+        verifiedOnce.add(splitKey(key)[0]);
+      }
+    }
     const deviceKeys = new Map();
     for (const entry of data.deviceKeys ?? []) {
       if (!Array.isArray(entry) || entry.length !== 3 || !FINGERPRINT.test(entry[2])) {
@@ -656,9 +698,18 @@ export class OmemoStore {
       }
       lastMessages.set(`${jidOf(entry[0])} ${entry[1]}`, entry[2]);
     }
+    // Lines not shown yet (keepNotice), optional as well.
+    const notices = new Map();
+    for (const entry of data.notices ?? []) {
+      if (!Array.isArray(entry) || entry.length !== 2 || !Array.isArray(entry[1])
+          || entry[1].length > MAX_KEPT_NOTICES || !entry[1].every((line) => typeof line === "string")) {
+        fail("a kept notice must be [jid, lines]");
+      }
+      notices.set(jidOf(entry[0]), [...entry[1]]);
+    }
 
     return new OmemoStore(
-      { deviceId: data.deviceId, identityPrivateKey: bytes(data.identityPrivateKey, 32, "identityPrivateKey"), namespaces, sessions, devices, encryption, trust, deviceKeys, lastMessages },
+      { deviceId: data.deviceId, identityPrivateKey: bytes(data.identityPrivateKey, 32, "identityPrivateKey"), namespaces, sessions, devices, encryption, trust, verifiedOnce, deviceKeys, lastMessages, notices },
       options
     );
   }

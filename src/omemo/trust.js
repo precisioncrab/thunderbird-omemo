@@ -10,7 +10,8 @@
  *   - A contact's identity keys are accepted automatically ("blind") until
  *     the user verifies one of them.
  *   - Once one is verified, any new key for that contact is "undecided":
- *     not encrypted to until the user trusts or verifies it.
+ *     not encrypted to until the user trusts or verifies it. That stays so if
+ *     the verified key is distrusted later.
  *   - A device that shows up with a different key than before is always
  *     reported ("key-changed"); the new key then follows the two rules above.
  *   - "distrusted" keys are never encrypted to.

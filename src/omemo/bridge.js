@@ -210,6 +210,7 @@ export function installBridge(tb) {
     return () => watches.delete(watch);
   }
   const elementChildren = (node) => (node?.children ?? []).filter((c) => c.type !== "text");
+  const isCarbon = (c) => c.uri === NS_CARBONS && (c.localName === "sent" || c.localName === "received");
   function watchFor(stanza, kind) {
     if (!watches.size) {
       return null;
@@ -221,7 +222,7 @@ export function installBridge(tb) {
       }
       namespaces = elementChildren(stanza).map((c) => c.uri);
     } else {
-      const carbon = elementChildren(stanza).find((c) => c.uri === NS_CARBONS && (c.localName === "sent" || c.localName === "received"));
+      const carbon = elementChildren(stanza).find(isCarbon);
       const inner = carbon ? carbon.getElement(["forwarded", "message"]) : null;
       namespaces = [...elementChildren(stanza), ...elementChildren(inner)].map((c) => c.uri);
     }
@@ -632,8 +633,8 @@ export function installBridge(tb) {
       const state = omemo.store.trustOf(t.jid, omemo.store.deviceKey(t.jid, t.deviceId));
       log(`not encrypting to ${t.jid} device ${t.deviceId}: its key is ${state ?? "unknown"}`);
     }
-    for (const notice of notices) {
-      say(conversation, noticeText(notice));
+    for (const line of [...keptNotices(omemo.store, ourJid, peerJid), ...notices.map(noticeText)]) {
+      say(conversation, line);
     }
     if (![...byNs.twomemo, ...byNs.oldmemo].some((r) => r.jid === peerJid)) {
       if (heldBack.some((r) => r.jid === peerJid)) {
@@ -685,13 +686,46 @@ export function installBridge(tb) {
   }
 
   /**
-   * Decrypts an incoming message (or carbon) in place: the <encrypted> body
-   * replaces the fallback <body>, or a notice does if decryption fails.
+   * What's wrong with a Message Carbon, if anything (XEP-0280 section 11).
+   * Only our own account sends us carbons (no "from" means our own account,
+   * RFC 6120 8.1.2.1), and only of our own messages: a "sent" one is from us,
+   * a "received" one is to us. Checked before anything else looks at the
+   * stanza, encrypted or not.
    *
-   * @returns {"none"|"decrypted"|"failed"|"empty"|"forged"} "empty": an
-   *   empty OMEMO message, which shouldn't reach the conversation; "failed":
-   *   a notice replaced the body; "forged": a carbon that didn't come from
-   *   our own account, dropped without touching any OMEMO state.
+   * @returns {string|null} why it's dropped; null for a good carbon, and for
+   *   a stanza that isn't one.
+   */
+  function carbonProblem(account, stanza) {
+    const carbons = elementChildren(stanza).filter(isCarbon);
+    if (!carbons.length) {
+      return null;
+    }
+    const ourJid = bareJidOf(account);
+    // The server may have given this connection another address than the one set up.
+    const ours = [ourJid, bare(account._connection?._jid?.jid)].filter(Boolean);
+    const isOurs = (jid) => !jid || ours.includes(bare(jid));
+    const outerFrom = stanza.attributes.from;
+    if (!isOurs(outerFrom)) {
+      return `dropped a forged carbon: it came from ${bare(outerFrom)}, not from ${ourJid}`;
+    }
+    for (const carbon of carbons) {
+      const side = carbon.localName === "sent" ? "from" : "to";
+      const jid = carbon.getElement(["forwarded", "message"])?.attributes[side];
+      if (!isOurs(jid)) {
+        return `dropped a "${carbon.localName}" carbon: the message in it is ${side} ${bare(jid)}, not ${side} ${ourJid}`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Decrypts an incoming message (or carbon, checked by carbonProblem) in
+   * place: the <encrypted> body replaces the fallback <body>, or a notice
+   * does if decryption fails.
+   *
+   * @returns {"none"|"decrypted"|"failed"|"empty"} "empty": an empty OMEMO
+   *   message, which shouldn't reach the conversation; "failed": a notice
+   *   replaced the body.
    */
   function decryptInPlace(account, stanza) {
     const carbon = stanza.getChildren("sent").concat(stanza.getChildren("received")).find((c) => c.uri === NS_CARBONS);
@@ -703,15 +737,6 @@ export function installBridge(tb) {
       return "none";
     }
     const ourJid = bareJidOf(account);
-    // XEP-0280 section 11: only our own account sends us carbons (no "from"
-    // means our own account, RFC 6120 8.1.2.1). Anyone else could wrap a
-    // message claiming to be from a contact, so check before decrypting:
-    // decrypting starts sessions, uses up prekeys and trusts new keys.
-    const outerFrom = stanza.attributes.from;
-    if (carbon && outerFrom && bare(outerFrom) !== ourJid) {
-      log(`dropped a forged carbon: it came from ${bare(outerFrom)}, not from ${ourJid}`);
-      return "forged";
-    }
     const sender = target.attributes.from ?? ourJid;
     const peerJid = bare(isSent ? target.attributes.to : sender);
     if (!decrypts(account, peerJid)) {
@@ -752,8 +777,11 @@ export function installBridge(tb) {
       // Trust (milestone 5): note new or changed keys, and don't vouch for a
       // message from a device we don't trust.
       const decision = decideTrust(omemo.store, bare(sender), message.sid, fingerprintOfWireKey(message.namespace, result.peerIdentityKey));
-      if (!empty) {
-        const lines = decision.notices.map((n) => `[OMEMO] ${noticeText(n)}`);
+      if (empty) {
+        // Nothing of it is shown, but what it tells us about keys is.
+        safely("showing a notice", () => showOrKeep(account, peerJid, bare(sender), decision.notices.map(noticeText)));
+      } else {
+        const lines = [...keptNotices(omemo.store, ourJid, peerJid), ...decision.notices.map(noticeText)].map((line) => `[OMEMO] ${line}`);
         if (!decision.use) {
           untrusted = true;
           lines.push(`[OMEMO] This message came from a device you don't trust (${bare(sender)} device ${message.sid}).`);
@@ -900,6 +928,11 @@ export function installBridge(tb) {
   };
 
   acct.onMessageStanza = function (aStanza, ...rest) {
+    const problem = safely("checking a carbon", () => carbonProblem(this, aStanza));
+    if (problem) {
+      log(problem);
+      return undefined;
+    }
     if (safely("checking the stanza watches", () => deliverWatched(this, aStanza, "message"))) {
       return undefined;
     }
@@ -927,7 +960,7 @@ export function installBridge(tb) {
       return undefined;
     }
     const outcome = safely("decrypting a message", () => decryptInPlace(this, aStanza));
-    if (outcome === "empty" || outcome === "forged") {
+    if (outcome === "empty") {
       return undefined;
     }
     if (outcome === "decrypted") {
@@ -999,6 +1032,26 @@ export function installBridge(tb) {
   /** Writes a line from the add-on into a conversation. */
   function say(conversation, text) {
     conversation.writeMessage(conversation.name, `[OMEMO] ${text}`, { system: true, noLog: true });
+  }
+
+  /**
+   * Shows lines about aboutJid's keys (peerJid's, or our own other devices')
+   * in the open chat with peerJid, or keeps them for the next message.
+   */
+  function showOrKeep(account, peerJid, aboutJid, lines) {
+    const conversation = conversationWith(account, peerJid);
+    for (const line of lines) {
+      if (conversation) {
+        say(conversation, line);
+      } else {
+        accounts.get(account).store.keepNotice(aboutJid, line);
+      }
+    }
+  }
+
+  /** The lines showOrKeep kept that belong in a chat with peerJid; they're then forgotten. */
+  function keptNotices(store, ourJid, peerJid) {
+    return [...new Set([peerJid, ourJid])].flatMap((jid) => store.takeNotices(jid));
   }
 
   /**
@@ -1191,10 +1244,15 @@ export function installBridge(tb) {
         say(conversation, `That fingerprint doesn't match device ${deviceId}'s key (${fp}). Not verified.`);
         return;
       }
+      const which = `${jid === ourJid ? "Your" : `${jid}'s`} device ${deviceId} (${fp})`;
+      if (verb === "trust" && store.trustOf(jid, fp) === "verified") {
+        say(conversation, `${which} is already verified, so nothing changed.`);
+        return;
+      }
       const state = { verify: "verified", trust: "trusted", distrust: "distrusted" }[verb];
       store.setTrust(jid, fp, state);
       notifyConversation(conversation);
-      say(conversation, `${jid === ourJid ? "Your" : `${jid}'s`} device ${deviceId} (${fp}) is now ${TRUST_DESCRIPTIONS[state]}.`);
+      say(conversation, `${which} is now ${TRUST_DESCRIPTIONS[state]}.`);
     })().catch((e) => say(conversation, `Couldn't ${verb} device ${deviceId}: ${e?.message ?? e}`));
   }
 
@@ -1391,7 +1449,12 @@ export function installBridge(tb) {
             return;
           }
           if (!matches) {
-            tell(`Device ${id} (${fp}) was not verified. If its key really is different, someone may be listening in; type /omemo distrust ${id} to stop encrypting to it.`);
+            store.setTrust(peerJid, fp, "distrusted");
+            notifyConversations(account, peerJid);
+            showOrKeep(account, peerJid, peerJid, [
+              `${peerJid}'s device ${id} (${fp}) is now distrusted, because you said its fingerprint doesn't match: messages aren't encrypted to it, and someone may be listening in. `
+              + `If you compared the wrong device, type /omemo trust ${id} to undo this.`,
+            ]);
             return;
           }
           store.setTrust(peerJid, fp, "verified");
