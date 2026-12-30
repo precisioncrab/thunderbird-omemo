@@ -44,6 +44,8 @@
  * "available" a failed device lookup blocks the message (retryable) rather
  * than counting as "no OMEMO". An address with no PEP at all, such as a
  * JMP.chat or Cheogram phone number, counts as "no OMEMO" (pep.js fetchItems).
+ * Encrypted messages that arrive before the account's keys are loaded wait
+ * for them, and so do the ones after them.
  * A contact who used OMEMO with us before doesn't go back to "no OMEMO" on
  * their own: if their server lists no devices, messages are held back until
  * it does, or until the user switches that chat off.
@@ -270,8 +272,16 @@ export function installBridge(tb) {
 
   /** @type {Map<object, ReturnType<typeof createOmemoAccount>>} */
   const accounts = new Map();
-  // Settles when each account's start() has finished or failed.
+  // Settles when each account's start() has finished or failed; until then
+  // the account is in `starting` too.
   const started = new Map();
+  const starting = new Set();
+  // Messages that came before an account's keys were loaded, in order:
+  // account -> [stanza, ...other arguments][]. Kept across a disconnect.
+  const held = new Map();
+  // The save each account's last disconnect started, by JID: the next
+  // connection loads the file after it.
+  const lastSaves = new Map();
   // Saves still running for accounts that disconnected; uninstall and
   // saveAll wait for them.
   const pendingSaves = new Set();
@@ -329,12 +339,25 @@ export function installBridge(tb) {
         ? `The encryption keys for ${jid} are saved again.`
         : `Warning: the encryption keys for ${jid} couldn't be saved (${problem}). Encrypted chats go on, but if this lasts until Thunderbird closes, `
           + "messages may be unreadable afterwards. Check that the disk isn't full. The add-on keeps trying.")),
+      onNewOwnDevice: (device) => safely("telling about a new device", () => announceOwnDevice(account, omemo, device)),
       saverOptions: { setTimer, clearTimer },
     });
     accounts.set(account, omemo);
+    starting.add(account);
+    const isCurrent = () => accounts.get(account) === omemo;
+    // Loading the keys doesn't wait in the queue: messages may be coming in.
+    const loaded = Promise.resolve(lastSaves.get(jid))
+      .then(() => (isCurrent() ? omemo.load() : undefined))
+      .then(() => {
+        if (isCurrent() && omemo.store) {
+          releaseHeld(account);
+        }
+      })
+      .catch(() => {}); // start() fails with the same error
     startQueue = startQueue
       .then(pause)
-      .then(() => (accounts.get(account) === omemo ? omemo.start() : undefined))
+      .then(() => loaded)
+      .then(() => (isCurrent() ? omemo.start() : undefined))
       .then(() => {
         if (accounts.get(account) === omemo) {
           scheduleMaintenance(account, omemo);
@@ -343,8 +366,45 @@ export function installBridge(tb) {
       })
       .catch((e) => {
         log(`ERROR: starting OMEMO for ${jid} failed: ${e?.message ?? e}`);
+      })
+      .then(() => {
+        if (isCurrent()) {
+          starting.delete(account);
+          releaseHeld(account);
+        }
       });
     started.set(account, startQueue);
+  }
+
+  /**
+   * Whether a message has to wait for the account's keys: it's encrypted
+   * with OMEMO and they're being loaded or made. Later messages wait behind
+   * it, so the order stays. Group chats aren't ours to decrypt.
+   */
+  function mustWait(account, stanza) {
+    if (stanza.attributes.type === "groupchat") {
+      return false;
+    }
+    if (held.has(account)) {
+      return true;
+    }
+    if (!starting.has(account) || accounts.get(account)?.store) {
+      return false;
+    }
+    const message = omemoMessageIn(account, stanza);
+    return message !== null && decrypts(account, message.peerJid);
+  }
+
+  /** Handles the messages that waited for the account's keys. */
+  function releaseHeld(account) {
+    const messages = held.get(account) ?? [];
+    held.delete(account);
+    if (messages.length) {
+      log(`handling ${messages.length} messages for ${bareJidOf(account)} that came before its keys were loaded`);
+    }
+    for (const [stanza, ...rest] of messages) {
+      safely("handling a message that waited", () => receiveMessage(account, stanza, rest));
+    }
   }
 
   function stopAccount(account) {
@@ -354,14 +414,22 @@ export function installBridge(tb) {
     }
     accounts.delete(account);
     started.delete(account);
+    starting.delete(account);
     if (maintenanceTimers.has(account)) {
       clearTimer(maintenanceTimers.get(account));
       maintenanceTimers.delete(account);
     }
+    const jid = bareJidOf(account);
     const saving = omemo.stop()
-      .catch((e) => log(`ERROR: saving OMEMO keys for ${bareJidOf(account)} failed: ${e?.message ?? e}`))
-      .finally(() => pendingSaves.delete(saving));
+      .catch((e) => log(`ERROR: saving OMEMO keys for ${jid} failed: ${e?.message ?? e}`))
+      .finally(() => {
+        pendingSaves.delete(saving);
+        if (lastSaves.get(jid) === saving) {
+          lastSaves.delete(jid);
+        }
+      });
     pendingSaves.add(saving);
+    lastSaves.set(jid, saving);
     return saving;
   }
 
@@ -895,6 +963,26 @@ export function installBridge(tb) {
   }
 
   /**
+   * The OMEMO message in an incoming stanza, directly or in the message a
+   * Message Carbon forwards.
+   *
+   * @returns {{ target: object, elements: object[], isSent: boolean, sender: string, peerJid: string }|null}
+   *   target: the message itself; isSent: a carbon of our own; peerJid: whose
+   *   conversation it belongs to. null if there's no <encrypted> in it.
+   */
+  function omemoMessageIn(account, stanza) {
+    const carbon = stanza.getChildren("sent").concat(stanza.getChildren("received")).find((c) => c.uri === NS_CARBONS);
+    const isSent = carbon?.localName === "sent";
+    const target = carbon ? carbon.getElement(["forwarded", "message"]) : stanza;
+    const elements = elementChildren(target).filter((c) => c.localName === "encrypted" && namespaceOf({ ns: c.uri }));
+    if (!elements.length) {
+      return null;
+    }
+    const sender = target.attributes.from ?? bareJidOf(account);
+    return { target, elements, isSent, sender, peerJid: bare(isSent ? target.attributes.to : sender) };
+  }
+
+  /**
    * Decrypts an incoming message (or carbon, checked by carbonProblem) in
    * place: the <encrypted> body replaces the fallback <body>, or a notice
    * does if decryption fails.
@@ -904,20 +992,13 @@ export function installBridge(tb) {
    *   replaced the body.
    */
   function decryptInPlace(account, stanza) {
-    const carbon = stanza.getChildren("sent").concat(stanza.getChildren("received")).find((c) => c.uri === NS_CARBONS);
-    const isSent = carbon?.localName === "sent";
-    const target = carbon ? carbon.getElement(["forwarded", "message"]) : stanza;
-    const elements = (target?.children ?? []).filter((c) => c.type !== "text" && c.localName === "encrypted" && namespaceOf({ ns: c.uri }));
+    const found = omemoMessageIn(account, stanza);
     const omemo = accounts.get(account);
-    if (!elements.length || !omemo?.store) {
+    if (!found || !omemo?.store || !decrypts(account, found.peerJid)) {
       return "none";
     }
+    const { target, elements, isSent, sender, peerJid } = found;
     const ourJid = bareJidOf(account);
-    const sender = target.attributes.from ?? ourJid;
-    const peerJid = bare(isSent ? target.attributes.to : sender);
-    if (!decrypts(account, peerJid)) {
-      return "none";
-    }
 
     // One <encrypted> per namespace the sender used; take the one with a key
     // for this device, twomemo first.
@@ -1036,9 +1117,12 @@ export function installBridge(tb) {
         const account = this._account;
         const peerJid = bare(this.to);
         let decision = wants;
-        if (decision === "not-ready") {
-          // Sent while OMEMO starts: wait for it rather than guess.
+        if (decision !== "no") {
+          // Sent while OMEMO starts: wait until our own device lists are read.
           await started.get(account);
+        }
+        if (decision === "not-ready") {
+          // The keys, and with them the choice for this chat, weren't loaded.
           decision = wantsEncryption(account, peerJid);
           if (decision === "not-ready") {
             throw new Error("OMEMO isn't ready for this account yet, so it can't tell whether this chat is encrypted. Try again in a moment.");
@@ -1153,14 +1237,23 @@ export function installBridge(tb) {
     if (swallowed) {
       return undefined;
     }
-    const outcome = safely("decrypting a message", () => decryptInPlace(this, aStanza));
+    if (safely("checking whether a message has to wait", () => mustWait(this, aStanza))) {
+      held.set(this, [...(held.get(this) ?? []), [aStanza, ...rest]]);
+      return undefined;
+    }
+    return receiveMessage(this, aStanza, rest);
+  };
+
+  /** Decrypts a message if it's ours to decrypt, and passes it on to Thunderbird. */
+  function receiveMessage(account, aStanza, rest) {
+    const outcome = safely("decrypting a message", () => decryptInPlace(account, aStanza));
     if (outcome === "empty") {
       return undefined;
     }
     if (outcome === "decrypted") {
       markEncrypted++;
       try {
-        return originals.get("onMessageStanza").call(this, aStanza, ...rest);
+        return originals.get("onMessageStanza").call(account, aStanza, ...rest);
       } finally {
         markEncrypted--;
       }
@@ -1174,8 +1267,8 @@ export function installBridge(tb) {
         tb.onIncomingEncrypted?.(String(aStanza.attributes.from), { namespace: encrypted.uri, xml: encrypted.getXML() });
       }
     });
-    return originals.get("onMessageStanza").call(this, aStanza, ...rest);
-  };
+    return originals.get("onMessageStanza").call(account, aStanza, ...rest);
+  }
 
   // While Thunderbird handles a message we decrypted, whatever it writes to a
   // conversation (the incoming message, or a carbon of our own) gets the
@@ -1255,6 +1348,26 @@ export function installBridge(tb) {
     if (!open.length) {
       accounts.get(account)?.store?.keepNotice(bareJidOf(account), line);
     }
+  }
+
+  /**
+   * Tells the user that one of our accounts has a new device, which gets a
+   * copy of what they send, and learns its key so /omemo can show it.
+   */
+  function announceOwnDevice(account, omemo, { id, label }) {
+    const store = omemo.store;
+    const ourJid = bareJidOf(account);
+    tellAccount(account, `Your account ${ourJid} has a new device: ${id}${label ? ` ("${label}")` : ""}. `
+      + (store.hasVerified(ourJid)
+        ? `Messages aren't encrypted to it until you check it: /omemo verify ${id} or /omemo trust ${id}. `
+        : "The messages you send are encrypted to it too. ")
+      + `/omemo shows its fingerprint. If you didn't add it yourself, type /omemo distrust ${id} and change your account's password.`);
+    const [ns] = listedIn(store, ourJid, id);
+    omemo.getBundle(ns, ourJid, id).then((bundle) => {
+      if (bundle && accounts.get(account) === omemo && store.deviceKey(ourJid, id) === null) {
+        decideTrust(store, ourJid, id, formatFingerprint(bundle.identityKey.curve25519)); // its notice would say the same again
+      }
+    }).catch((e) => log(`couldn't get the key of our new device ${id}: ${e?.message ?? e}`));
   }
 
   /** The lines showOrKeep kept that belong in a chat with peerJid; they're then forgotten. */
@@ -1888,6 +2001,13 @@ export function installBridge(tb) {
           SupportedFeatures.splice(i, 1);
         }
       }
+      // Messages still waiting for keys: Thunderbird shows them as they came.
+      for (const [account, messages] of held) {
+        for (const args of messages) {
+          safely("passing on a message that waited", () => originals.get("onMessageStanza").apply(account, args));
+        }
+      }
+      held.clear();
       await Promise.all([...accounts.keys()].map((a) => stopAccount(a)));
       await Promise.all(pendingSaves);
       maintenanceTimers.clear();

@@ -47,6 +47,7 @@ Cheogram chats in both directions. What's in place:
   your own old installs off your device list.
 - A new session by itself (or with `/omemo reset`) when a device's messages can't be read
   any more, for example after restoring an old Thunderbird profile.
+- A notice in the chat when a new device appears on your own account.
 - Names for chat contacts from your address book: contacts that show only an address,
   such as SMS numbers through Cheogram, get the name on their address book card, matched
   by phone number in any format, or by chat or email address. Per account, on the options page's Chat contacts tab: off (the default),

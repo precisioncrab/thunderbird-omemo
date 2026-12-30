@@ -28,11 +28,12 @@ async function encryptedChat() {
   return { ...ctx, conv };
 }
 
-/** Pushes from carol for both device list nodes, with nothing on the list. */
+/** Pushes from carol for both device list nodes, each with an empty list. */
 async function pushEmptyLists({ accounts, storeOf }) {
-  for (const node of LIST_NODES) {
+  for (const ns of ["oldmemo", "twomemo"]) {
     accounts[T1].onMessageStanza(parseToXmlNode(`<message xmlns="jabber:client" from="${CAROL}" to="${T1}" type="headline">` +
-      `<event xmlns="http://jabber.org/protocol/pubsub#event"><items node="${node}"/></event></message>`));
+      `<event xmlns="http://jabber.org/protocol/pubsub#event"><items node="${f.deviceListLocation(ns).node}"><item id="current">` +
+      `${serialize(f.buildDeviceList(ns, []))}</item></items></event></message>`));
   }
   await until(() => !storeOf(T1).devices("twomemo", CAROL).length && !storeOf(T1).devices("oldmemo", CAROL).length, "the pushes");
 }
