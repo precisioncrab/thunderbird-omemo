@@ -38,6 +38,13 @@ export const NO_PEP_CONDITIONS = ["service-unavailable", "feature-not-implemente
 /** Errors that mean we may not read the node, not that it's missing. */
 export const REFUSAL_CONDITIONS = ["forbidden", "not-authorized", "not-allowed", "registration-required", "subscription-required"];
 
+/**
+ * Errors of type cancel (RFC 6120 section 8.3.3) that come from a server in
+ * trouble, or from not reaching it. They say nothing about what the address
+ * publishes.
+ */
+export const SERVER_TROUBLE_CONDITIONS = ["internal-server-error", "remote-server-not-found", "remote-server-timeout"];
+
 export class PepError extends Error {
   /**
    * @param {{ type: string|null, condition: string|null, pubsubCondition: string|null, text: string|null }} details
@@ -188,15 +195,17 @@ export function createPep(sendIq) {
      *   address has no PEP at all (NO_PEP_CONDITIONS: a gateway contact
      *   such as a JMP.chat or Cheogram phone number) or answers with any
      *   error a retry won't change (type cancel). Errors that may pass
-     *   (type wait, a timeout) and refusals (REFUSAL_CONDITIONS, whatever
-     *   their type) still throw: the node may be there.
+     *   (type wait, a timeout, SERVER_TROUBLE_CONDITIONS) and refusals
+     *   (REFUSAL_CONDITIONS), whatever their type, still throw: the node may
+     *   be there.
      */
     async fetchItems(jid, node, itemId) {
       let reply;
       try {
         reply = await request(itemsIq(jid, node, itemId));
       } catch (e) {
-        if (e instanceof PepError && (e.condition === "item-not-found" || (jid !== null && (NO_PEP_CONDITIONS.includes(e.condition) || (e.type === "cancel" && !REFUSAL_CONDITIONS.includes(e.condition)))))) {
+        const mayBeThere = [...REFUSAL_CONDITIONS, ...SERVER_TROUBLE_CONDITIONS];
+        if (e instanceof PepError && (e.condition === "item-not-found" || (jid !== null && (NO_PEP_CONDITIONS.includes(e.condition) || (e.type === "cancel" && !mayBeThere.includes(e.condition)))))) {
           return [];
         }
         throw e;

@@ -308,7 +308,7 @@ test("accounts already connected at install get OMEMO too", async () => {
 test("dispatchMessage: diagnostics, then Thunderbird's own send", () => {
   const { tb, outgoing, lines } = setup();
   const conversation = Object.create(tb.xmppBase.XMPPConversationPrototype);
-  Object.assign(conversation, { to: "bob@example.org", id: 3 });
+  Object.assign(conversation, { _account: tb.makeAccount("alice@example.org"), to: "bob@example.org", id: 3 });
   conversation.dispatchMessage("hello");
   assert.deepEqual(outgoing, [[3, "hello"]]);
   assert.deepEqual(tb.calls.at(-1), ["dispatchMessage", "bob@example.org", "hello"]);

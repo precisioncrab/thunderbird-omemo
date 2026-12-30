@@ -152,6 +152,19 @@
       text-decoration: none;
       font-weight: 600;
     }
+    .problem {
+      padding: 10px 12px;
+      border: 2px solid light-dark(#c50f1f, #ff6b75);
+      border-radius: 6px;
+      background: light-dark(#fdecee, #4a1a1f);
+      margin-bottom: 16px;
+    }
+    .problem[hidden] {
+      display: none;
+    }
+    .problem p {
+      margin: 6px 0 0;
+    }
     .account {
       padding: 10px;
       border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
@@ -187,6 +200,11 @@
 </head>
 <body>
   <h1>OMEMO encryption for XMPP chats</h1>
+  <aside class="problem" id="start-problem" role="alert" hidden>
+    <span class="name">OMEMO couldn't start. Your chats are NOT encrypted.</span>
+    <p>Thunderbird sends XMPP messages unencrypted, in every chat, until this is fixed. Restart Thunderbird first. If this message comes back, look for an update of this add-on: a new Thunderbird version may need one.</p>
+    <p class="detail" id="start-problem-reason"></p>
+  </aside>
   <aside class="pro" id="pro" hidden>
     <span class="name" id="pro-name"></span>
     <a id="pro-link" href="#" target="_blank" rel="noopener"></a>
@@ -210,7 +228,7 @@
     <label class="mode">
       <input type="radio" name="mode" value="available">
       <span class="name">Always use OMEMO when available</span>
-      <span class="detail">Chats with contacts who use OMEMO are encrypted automatically. Everyone else, such as SMS contacts through a gateway, gets normal unencrypted messages.</span>
+      <span class="detail">Chats with contacts who use OMEMO are encrypted automatically. Everyone else, such as SMS contacts through a gateway, gets normal unencrypted messages. If a contact who used OMEMO before suddenly lists no devices, messages to them wait until you decide.</span>
     </label>
     <label class="mode">
       <input type="radio" name="mode" value="always">

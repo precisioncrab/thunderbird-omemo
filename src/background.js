@@ -350,10 +350,50 @@ browser.runtime.onMessageExternal.addListener((message, sender) => {
   }
 });
 
+/**
+ * OMEMO couldn't start, so Thunderbird's chats work without it. Says so on
+ * the options page (startProblem in storage), and opens it.
+ */
+async function reportStartProblem(error) {
+  const reason = String(error?.message ?? error);
+  console.log(`[omemo] ERROR: OMEMO couldn't start: ${reason}`);
+  try {
+    await browser.storage.local.set({ startProblem: { version: browser.runtime.getManifest().version, reason } });
+  } catch (e) {
+    console.log(`[omemo] ERROR: saving the start problem failed: ${e?.message ?? e}`);
+  }
+  try {
+    await browser.tabs.create({ url: browser.runtime.getURL("src/options/options.html#settings") });
+  } catch {
+    await browser.runtime.openOptionsPage(); // no window to open a tab in yet
+  }
+}
+
+/** Starts the Experiment with the saved setting. @returns {Promise<boolean>} */
+async function startOmemo() {
+  try {
+    const { settings } = await browser.storage.local.get("settings");
+    await browser.omemoXmpp.setSettings({ ...DEFAULT_SETTINGS, ...settings });
+    await browser.omemoXmpp.install();
+  } catch (e) {
+    await reportStartProblem(e).catch((e2) => console.log(`[omemo] ERROR: showing the start problem failed: ${e2?.message ?? e2}`));
+    return false;
+  }
+  try {
+    const { startProblem } = await browser.storage.local.get("startProblem");
+    if (startProblem) {
+      await browser.storage.local.set({ startProblem: null });
+    }
+  } catch (e) {
+    console.log(`[omemo] ERROR: clearing an earlier start problem failed: ${e?.message ?? e}`);
+  }
+  return true;
+}
+
 (async () => {
-  const { settings } = await browser.storage.local.get("settings");
-  await browser.omemoXmpp.setSettings({ ...DEFAULT_SETTINGS, ...settings });
-  await browser.omemoXmpp.install();
+  if (!(await startOmemo())) {
+    return;
+  }
   console.log("[omemo] install() finished; OMEMO starts on each XMPP account as it connects.");
   // Accounts that connected before this script was listening.
   applyChatNamesSoon();

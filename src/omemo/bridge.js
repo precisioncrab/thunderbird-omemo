@@ -44,6 +44,9 @@
  * "available" a failed device lookup blocks the message (retryable) rather
  * than counting as "no OMEMO". An address with no PEP at all, such as a
  * JMP.chat or Cheogram phone number, counts as "no OMEMO" (pep.js fetchItems).
+ * A contact who used OMEMO with us before doesn't go back to "no OMEMO" on
+ * their own: if their server lists no devices, messages are held back until
+ * it does, or until the user switches that chat off.
  *
  * Thunderbird's chat UI shows a conversation's encryptionState (the lock
  * button and "Encryption Status"), which the bridge provides for XMPP 1:1
@@ -402,15 +405,17 @@ export function installBridge(tb) {
    * know. A contact whose lists both came back empty is remembered for a
    * while; a failed lookup is not remembered.
    *
+   * @param {{ refresh?: boolean }} [options] - refresh: ask the server now,
+   *   whatever we remember.
    * @returns {Promise<{ found: boolean|null, error: string|null }>} found:
    *   null if it couldn't be told (OMEMO not ready, or a lookup failed).
    */
-  async function lookUpDevices(account, peerJid) {
-    if (knownToHaveDevices(account, peerJid)) {
+  async function lookUpDevices(account, peerJid, { refresh = false } = {}) {
+    if (!refresh && knownToHaveDevices(account, peerJid)) {
       return { found: true, error: null };
     }
     const key = `${bareJidOf(account)} ${peerJid}`;
-    if ((noDevicesUntil.get(key) ?? 0) > Date.now()) {
+    if (!refresh && (noDevicesUntil.get(key) ?? 0) > Date.now()) {
       return { found: false, error: null };
     }
     const omemo = accounts.get(account);
@@ -419,7 +424,7 @@ export function installBridge(tb) {
     }
     let found;
     try {
-      const lists = await Promise.all([omemo.getDevices("twomemo", peerJid), omemo.getDevices("oldmemo", peerJid)]);
+      const lists = await Promise.all([omemo.getDevices("twomemo", peerJid, { refresh }), omemo.getDevices("oldmemo", peerJid, { refresh })]);
       found = lists.some((l) => l.length);
     } catch (e) {
       log(`looking up ${peerJid}'s OMEMO devices failed: ${e?.message ?? e}`);
@@ -431,6 +436,17 @@ export function installBridge(tb) {
       noDevicesUntil.set(key, Date.now() + NO_DEVICES_RECHECK_MS);
     }
     return { found, error: null };
+  }
+
+  /**
+   * Whether messages to this contact wait although we know no devices of
+   * theirs: mode "available", no choice for the chat, and they used OMEMO
+   * with us before.
+   */
+  function heldBackWithoutDevices(account, peerJid) {
+    return wantsEncryption(account, peerJid) === "if-devices"
+      && !knownToHaveDevices(account, peerJid)
+      && accounts.get(account).store.hasUsedOmemo(peerJid);
   }
 
   /** Tells Thunderbird's UI to redraw a conversation's encryption state. */
@@ -485,7 +501,8 @@ export function installBridge(tb) {
         }
       });
     }
-    return states.NOT_SUPPORTED;
+    // Nothing goes out unencrypted there, so the lock doesn't say it does.
+    return heldBackWithoutDevices(account, peerJid) ? encrypted : states.NOT_SUPPORTED;
   }
 
   /** When we last heard from a device, or (never) since it was first listed. */
@@ -622,7 +639,7 @@ export function installBridge(tb) {
       if (heldBack.some((r) => r.jid === peerJid)) {
         throw new Error(`none of ${peerJid}'s devices are trusted yet (type /omemo to see them, then /omemo verify <device> or /omemo trust <device>).`);
       }
-      throw new Error(`${peerJid} has no OMEMO devices${mode === "always" ? " (type /omemo off to allow unencrypted messages with them)" : ""}.`);
+      throw new Error(`${peerJid} has no OMEMO devices${mode === "always" || mode === "available" ? " (type /omemo off to allow unencrypted messages with them)" : ""}.`);
     }
     const parts = [];
     for (const ns of ["twomemo", "oldmemo"]) {
@@ -765,12 +782,26 @@ export function installBridge(tb) {
     return empty ? "empty" : failed || untrusted ? "failed" : "decrypted";
   }
 
+  /** Says in the chat that a message wasn't sent. */
+  function showNotSent(conversation, why) {
+    log(`ERROR: a message to ${conversation.to} was not sent: ${why}`);
+    safely("showing a send error", () => conversation.writeMessage(conversation.name,
+      `[OMEMO] Your message was not sent, because ${why}`, { system: true, error: true }));
+  }
+
   conv.dispatchMessage = function (aMsg, aAction = false) {
-    const wants = safely("dispatchMessage", () => {
+    safely("dispatchMessage diagnostics", () => {
       log(`dispatchMessage hook fired: to ${this.to}, ${String(aMsg).length} characters, action ${Boolean(aAction)}`);
       tb.onOutgoing?.(this.id, String(aMsg));
-      return wantsEncryption(this._account, bare(this.to));
-    }) ?? "no";
+    });
+    let wants;
+    try {
+      wants = wantsEncryption(this._account, bare(this.to));
+    } catch (e) {
+      // Not knowing isn't a "no": don't send it unencrypted.
+      showNotSent(this, `the add-on couldn't tell whether this chat is encrypted: ${e?.message ?? e}`);
+      return undefined;
+    }
     if (wants === "no" && !this._omemoQueue) {
       return originals.get("dispatchMessage").call(this, aMsg, aAction);
     }
@@ -793,9 +824,16 @@ export function installBridge(tb) {
         }
         let encrypt = decision === "yes";
         if (decision === "if-devices") {
-          const { found, error } = await lookUpDevices(account, peerJid);
+          let { found, error } = await lookUpDevices(account, peerJid);
+          if (found === false && accounts.get(account)?.store?.hasUsedOmemo(peerJid)) {
+            // They used OMEMO before, so ask their server again before believing it.
+            ({ found, error } = await lookUpDevices(account, peerJid, { refresh: true }));
+            if (found === false) {
+              throw new Error(`${peerJid} used OMEMO before, but their server lists no OMEMO devices for them now. Try again later, or type /omemo off to send this chat's messages unencrypted.`);
+            }
+          }
           if (found === null) {
-            throw new Error(`couldn't check whether ${peerJid} uses OMEMO (${error}). Try again in a moment.`);
+            throw new Error(`couldn't check whether ${peerJid} uses OMEMO (${error}). Try again in a moment. To send this chat's messages unencrypted instead, type /omemo off.`);
           }
           encrypt = found;
         }
@@ -805,11 +843,7 @@ export function installBridge(tb) {
         }
         await sendEncrypted(this, text);
       })
-      .catch((e) => {
-        log(`ERROR: an encrypted message to ${this.to} was not sent: ${e?.message ?? e}`);
-        safely("showing a send error", () => this.writeMessage(this.name,
-          `[OMEMO] Your message was not sent, because it couldn't be encrypted: ${e?.message ?? e}`, { system: true, error: true }));
-      });
+      .catch((e) => showNotSent(this, `it couldn't be encrypted: ${e?.message ?? e}`));
     delete this._typingState;
     return undefined;
   };
@@ -1033,7 +1067,9 @@ export function installBridge(tb) {
       const wants = wantsEncryption(account, peerJid);
       const lines = [
         `Setting: ${mode === null ? "test build (fixed list)" : MODE_NAMES[mode]}; this chat: ${store.encryptionChoice(peerJid) ?? "follows the setting"}.`,
-        `Messages to ${peerJid} are ${wants === "yes" || (wants === "if-devices" && knownToHaveDevices(account, peerJid)) ? "encrypted" : "not encrypted"}.`,
+        heldBackWithoutDevices(account, peerJid)
+          ? `Messages to ${peerJid} are held back: they used OMEMO before, but we know of no OMEMO devices of theirs now. /omemo off sends them unencrypted.`
+          : `Messages to ${peerJid} are ${wants === "yes" || (wants === "if-devices" && knownToHaveDevices(account, peerJid)) ? "encrypted" : "not encrypted"}.`,
         `This Thunderbird: device ${store.deviceId}, fingerprint ${formatFingerprint(store.identityKeyPair().publicKey.curve25519)}`,
       ];
       const contact = deviceLines(store, peerJid);

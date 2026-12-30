@@ -97,6 +97,10 @@ test("someone else's address with no PEP (a JMP.chat or Cheogram number) reads a
   assert.deepEqual(await pep.createPep(async () => reply("cancel", "undefined-condition")).fetchItems("+15555550100@cheogram.com", "n"), []);
   // An error that may pass, or a refusal, still throws: it can't be told.
   await assert.rejects(pep.createPep(async () => reply("wait", "remote-server-timeout")).fetchItems("+15555550100@cheogram.com", "n"), (e) => e instanceof pep.PepError && e.condition === "remote-server-timeout");
+  // Server trouble comes with type cancel too (RFC 6120 8.3.3), but says nothing about the address.
+  for (const condition of ["remote-server-not-found", "remote-server-timeout", "internal-server-error"]) {
+    await assert.rejects(pep.createPep(async () => reply("cancel", condition)).fetchItems("bob@example.org", "n"), (e) => e instanceof pep.PepError && e.condition === condition, condition);
+  }
   for (const type of ["auth", "cancel"]) {
     await assert.rejects(pep.createPep(async () => reply(type, "forbidden")).fetchItems("bob@example.org", "n"), (e) => e instanceof pep.PepError && e.condition === "forbidden");
   }

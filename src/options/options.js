@@ -348,6 +348,18 @@ async function showCleanup() {
   document.getElementById("cleanup").hidden = false;
 }
 
+/** The warning at the top while OMEMO couldn't start (the background script notes it as startProblem). */
+function showStartProblem(problem) {
+  document.getElementById("start-problem-reason").textContent = problem ? `Version ${problem.version}. What went wrong: ${problem.reason}` : "";
+  document.getElementById("start-problem").hidden = !problem;
+}
+browser.storage.local.get("startProblem").then(({ startProblem }) => showStartProblem(startProblem));
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.startProblem) {
+    showStartProblem(changes.startProblem.newValue);
+  }
+});
+
 showPro();
 showCleanup().catch(() => {});
 load();

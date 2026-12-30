@@ -363,6 +363,19 @@ export class OmemoStore {
   }
 
   /**
+   * Whether this contact ever used OMEMO with us: we have a session with one
+   * of their devices, or have seen one's key. A device list alone doesn't
+   * count, nor does the user's choice for the chat.
+   *
+   * @returns {boolean}
+   */
+  hasUsedOmemo(jid) {
+    const who = bareJid(jid);
+    return [...this._data.deviceKeys.keys()].some((key) => splitKey(key)[0] === who)
+      || [...this._data.sessions.keys()].some((key) => splitKey(key)[1] === who);
+  }
+
+  /**
    * When we last decrypted a message from this device (for /omemo status,
    * and to spot old installs that never write any more).
    *
