@@ -40,6 +40,8 @@ _Current state and session log, newest on top. The task list is `docs/TASKS.md`;
 
 ## Next steps
 
+**Test build 0.1.18 (2026-12-31, on `main`): the fixes from the 2026-12-29 code review, and the paid version's new name.** 0.1.16 plus two fix rounds and the rename of 0.1.17 (which was never tested by itself). 418 tests. `dist/thunderbird-omemo-0.1.18.xpi`, not released. Next: the maintainer runs it in Thunderbird (the steps are in the log entry of 2026-12-31).
+
 **Test build 0.1.17 (2026-12-24, branch `rename-xmpp-calls`, not pushed): the paid version's new name, XMPP Calls for Thunderbird** (was OMEMO for Thunderbird + Calls). 0.1.16 plus the name in the options page card, the `/call` answer and row, the update note and the README. Not released; 0.1.16 waits on the maintainer's test first.
 
 **Test build 0.1.15 (2026-12-03): empty oldmemo messages carry an `<iv>`.** The messages that confirm a session (no text) left it out, and strict clients such as python-oldmemo reject a header without one. 331 tests. `dist/thunderbird-omemo-0.1.15.xpi`, not released. Next: the maintainer runs it in Thunderbird.
@@ -76,6 +78,16 @@ _Current state and session log, newest on top. The task list is `docs/TASKS.md`;
 - **The project-root docs are not in git:** `NEXT.md`, `_context.md` and `AGENTS.md` sit outside the repo. Consider moving them in.
 
 ## Log
+
+### 2026-12-31
+
+- **Test build 0.1.18: the 2026-12-29 code review's fixes, merged with the rename (418 tests, not yet run in Thunderbird).** Built by two unattended fix rounds on 2026-12-29, read through and merged on 2026-12-31.
+  - **Nothing goes out unencrypted by accident.** In "use OMEMO when available", a contact who used OMEMO before and now lists no devices is asked for again, and the message is held back instead of sent as plain text (`/omemo off` sends unencrypted on purpose). Server trouble (`internal-server-error`, `remote-server-not-found`, `remote-server-timeout`) no longer counts as "no OMEMO". If the add-on can't tell whether a chat is encrypted, the message isn't sent. If OMEMO can't start at all, the options page opens with a red warning.
+  - **Carbons are checked before anything else** looks at the stanza, including the message inside (a "sent" one must be from us, a "received" one to us).
+  - **Sessions repair themselves.** A replaced session is kept (up to 5 per device), so messages still under way on it can be read. When a device's messages can't be read, a new session starts by itself (at most every ten minutes per device, doubling up to a day), and `/omemo reset <device>` does it by hand.
+  - **Trust.** A verified key keeps getting the messages until the user trusts or verifies the device's new key. A contact verified once stays "new keys wait for me" even if that key is distrusted later. "They don't match" in Verify Identity now distrusts the device. `/omemo verify <device>` and `/omemo trust <device>` mean the fingerprint the chat last showed; if the key changed since, nothing is verified. Key notices for a chat that isn't open are kept for the next message.
+  - **Start-up.** Encrypted messages that arrive before the keys are loaded wait for them, in order. A device list notification that carries no list is fetched instead of read as empty. A new device on the user's own account is announced once. A key store that can't be saved is reported in the chat, retried every minute, and a new device isn't published until its keys are saved.
+  - **Hand test:** `/omemo reset <device>` and a message each way; put an older copy of the key file back and check that one "Started a new encrypted session" line comes and the next message reads; three messages from the phone while Thunderbird is closed show decrypted and in order; a new device on the own account gives one notice, is listed by `/omemo`, and `/omemo distrust <device>` keeps it from reading; the options page card and `/call` name XMPP Calls for Thunderbird.
 
 ### 2026-12-24
 
