@@ -40,6 +40,8 @@ _Current state and session log, newest on top. The task list is `docs/TASKS.md`;
 
 ## Next steps
 
+**Test build 0.1.17 (2026-12-24, branch `rename-xmpp-calls`, not pushed): the paid version's new name, XMPP Calls for Thunderbird** (was OMEMO for Thunderbird + Calls). 0.1.16 plus the name in the options page card, the `/call` answer and row, the update note and the README. Not released; 0.1.16 waits on the maintainer's test first.
+
 **Test build 0.1.15 (2026-12-03): empty oldmemo messages carry an `<iv>`.** The messages that confirm a session (no text) left it out, and strict clients such as python-oldmemo reject a header without one. 331 tests. `dist/thunderbird-omemo-0.1.15.xpi`, not released. Next: the maintainer runs it in Thunderbird.
 
 **0.1.15 released 2026-12-05** (https://github.com/precisioncrab/thunderbird-omemo/releases/tag/v0.1.15; empty oldmemo messages always carry an `<iv>`; the maintainer's test passed in + Calls 0.3.14; `updates.json` and the DOAP file list it). Gumroad file: optional, now and then.
@@ -74,6 +76,10 @@ _Current state and session log, newest on top. The task list is `docs/TASKS.md`;
 - **The project-root docs are not in git:** `NEXT.md`, `_context.md` and `AGENTS.md` sit outside the repo. Consider moving them in.
 
 ## Log
+
+### 2026-12-24
+
+- **The paid version is renamed XMPP Calls for Thunderbird (test build 0.1.17, 341 tests).** The maintainer's decision of 2026-12-10, replacing the plan to rename only once OMEMO ships in Thunderbird. `src/pro.js` `name`, the options page's card (its text now says the paid version includes this add-on's OMEMO encryption, since the new name no longer says OMEMO), the `/call` row in the Instructions, the update note on the options page and in the README, the README's section (which says the old name, for people who know it). Kept, as in the 2026-10-21 rename: the Gumroad link `/l/omemo-pro`, `OMEMO_PRO` and `isPro` in code, the add-on ID, the repo name. The card's button still says Add calls.
 
 ### 2026-12-05
 
